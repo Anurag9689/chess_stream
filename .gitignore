@@ -1,0 +1,103 @@
+# ==============================================================================
+# Chess Stream Arena - Root Git Ignore File
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Operating System & Environment
+# ------------------------------------------------------------------------------
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+*.swp
+*~
+*.bak
+*.backup
+*.tmp
+
+# ------------------------------------------------------------------------------
+# Secrets & Environment Configurations
+# ------------------------------------------------------------------------------
+.env
+*.env
+*.env.local
+*.env.*.local
+!*.env.example
+
+# ------------------------------------------------------------------------------
+# IDEs & Editors
+# ------------------------------------------------------------------------------
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.history/
+
+# ------------------------------------------------------------------------------
+# Go Backend (chess_stream_backend)
+# ------------------------------------------------------------------------------
+chess_stream_backend/server
+server
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+chess_stream_backend/bin/
+bin/
+
+# ------------------------------------------------------------------------------
+# Flutter & Dart (chess_stream_app)
+# ------------------------------------------------------------------------------
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+build/
+**/build/
+coverage/
+**/coverage/
+**/doc/api/
+app.*.symbols
+app.*.map.json
+
+# Android build & local paths
+**/android/.gradle/
+**/android/local.properties
+**/android/app/debug/
+**/android/app/profile/
+**/android/app/release/
+**/android/key.properties
+**/*.keystore
+**/*.jks
+**/Captures/
+**/gradle-app.setting
+
+# iOS & macOS build artifacts
+**/ios/Flutter/.last_build_id
+**/ios/Flutter/ephemeral/
+**/ios/Flutter/Generated.xcconfig
+**/ios/Flutter/app.flx
+**/ios/Flutter/app.zip
+**/ios/Flutter/flutter_assets/
+**/macos/Flutter/ephemeral/
+**/macos/Flutter/GeneratedPluginRegistrant.swift
+**/xcuserdata/
+**/*.xcuserdatad/
+**/*.xccheckout
+**/*.moved-aside
+**/*.hmap
+**/*.ipa
+**/*.dSYM.zip
+**/*.dSYM
+
+# Linux & Windows build artifacts
+**/windows/flutter/ephemeral/
+**/linux/flutter/ephemeral/
