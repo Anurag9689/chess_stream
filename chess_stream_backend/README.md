@@ -16,9 +16,14 @@ export LIVEKIT_API_SECRET="your_api_secret_here"
 export PORT="8080"
 ```
 
-## ▶️ Running
+## ▶️ Building & Running
 ```bash
+# Run directly:
 go run main.go
+
+# Or build executable binary:
+go build -o server main.go
+./server
 ```
 
 Refer to the root [README.md](../README.md) for full project architecture and deployment details.

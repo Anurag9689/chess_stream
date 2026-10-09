@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import '../config/app_config.dart';
 import 'create_session_screen.dart';
 import 'session_screen.dart';
 
@@ -16,25 +16,13 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   bool _isSearching = false;
 
-  String getBackendUrl() {
-    // 192.168.29.25 allows both physical smartphone on Wi-Fi and Android Emulator to reach Go backend
-    return 'http://192.168.29.25:8080';
-  }
-
-  String formatLiveKitUrl(String url) {
-    if (url.contains('localhost')) {
-      return url.replaceAll('localhost', '192.168.29.25');
-    }
-    return url;
-  }
-
   Future<void> _findRandomSession() async {
     setState(() {
       _isSearching = true;
     });
 
     try {
-      final backendUrl = getBackendUrl();
+      final backendUrl = AppConfig.backendUrl;
       final response = await http.post(
         Uri.parse('$backendUrl/api/session/find_random'),
         headers: {'Content-Type': 'application/json'},
@@ -51,7 +39,7 @@ class _HomeScreenState extends State<HomeScreen> {
               builder: (context) => SessionScreen(
                 isHost: false,
                 roomId: data['room_id'],
-                livekitUrl: formatLiveKitUrl(data['livekit_url']),
+                livekitUrl: AppConfig.formatLiveKitUrl(data['livekit_url']),
                 token: data['token'],
                 playerColor: data['color'],
                 gameMinutes: data['game_minutes'] ?? 10,
@@ -179,7 +167,7 @@ class _HomeScreenState extends State<HomeScreen> {
     });
 
     try {
-      final backendUrl = getBackendUrl();
+      final backendUrl = AppConfig.backendUrl;
       final response = await http.post(
         Uri.parse('$backendUrl/api/session/join'),
         headers: {'Content-Type': 'application/json'},
@@ -196,7 +184,7 @@ class _HomeScreenState extends State<HomeScreen> {
             builder: (context) => SessionScreen(
               isHost: false,
               roomId: data['room_id'],
-              livekitUrl: formatLiveKitUrl(data['livekit_url']),
+              livekitUrl: AppConfig.formatLiveKitUrl(data['livekit_url']),
               token: data['token'],
               playerColor: data['color'],
               gameMinutes: data['game_minutes'] ?? 10,

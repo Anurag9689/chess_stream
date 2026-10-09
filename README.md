@@ -163,10 +163,14 @@ The coordinator will start on `http://localhost:8080`.
    ```bash
    flutter pub get
    ```
-3. Configure Backend IP:
-   - For **Android Emulator**: Uses `10.0.2.2:8080` or your host LAN IP.
-   - For **Physical Phone**: Uses your laptop's local Wi-Fi IP (e.g. `192.168.x.x:8080`).
-   - *(Pre-configured in `lib/screens/home_screen.dart` and `lib/screens/create_session_screen.dart`).*
+3. Backend URL Configuration:
+   - **Android Emulator**: Works automatically out-of-the-box (`http://10.0.2.2:8080`).
+   - **iOS Simulator / Desktop**: Works automatically out-of-the-box (`http://localhost:8080`).
+   - **Physical Phone**: Pass your laptop's local LAN IP at run time:
+     ```bash
+     flutter run --dart-define=BACKEND_URL=http://<YOUR_LAN_IP>:8080
+     ```
+   *(Managed centrally in `lib/config/app_config.dart`).*
 4. Run on a connected device or emulator:
    ```bash
    flutter run
@@ -187,10 +191,10 @@ You can test real-time streaming and matchmaking between your laptop's Android e
 3. **Connect Phone**: Connect your phone via USB with **USB Debugging** enabled, connected to the same Wi-Fi network.
 4. **Launch Two Instances**:
    ```bash
-   # Terminal 1 - Run on Physical Phone
-   flutter run -d <physical-device-id>
+   # Terminal 1 - Run on Physical Phone (pointing to your laptop's Wi-Fi IP)
+   flutter run -d <physical-device-id> --dart-define=BACKEND_URL=http://192.168.x.x:8080
 
-   # Terminal 2 - Run on Android Emulator
+   # Terminal 2 - Run on Android Emulator (aliases host machine automatically)
    flutter run -d <emulator-device-id>
    ```
 5. **Test the Matchmaking**:
