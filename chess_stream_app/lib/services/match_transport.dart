@@ -31,6 +31,7 @@ class MatchTransport {
   final ValueChanged<String> onNotice;
   final ValueChanged<String> onError;
   final VoidCallback onOpponentLeft;
+  final VoidCallback? onPeerReady;
 
   TransportMode mode = TransportMode.waitingForPeer;
   bool isReady = false;
@@ -40,6 +41,9 @@ class MatchTransport {
   bool micMuted = false;
   bool opponentAudioMuted = false;
   String? fatalError;
+
+  // Queues critical chess/action packets during brief P2P -> LiveKit handovers.
+  final List<String> _pendingOutbound = [];
 
   // Signaling WebSocket
   WebSocketChannel? _signalChannel;
@@ -80,6 +84,7 @@ class MatchTransport {
     required this.onNotice,
     required this.onError,
     required this.onOpponentLeft,
+    this.onPeerReady,
   }) {
     cameraOn = !startCameraOff;
     micMuted = startMuted;
@@ -359,6 +364,10 @@ class MatchTransport {
         }
       } catch (_) {}
     };
+    if (dc.state == rtc.RTCDataChannelState.RTCDataChannelOpen) {
+      _p2pDataOpen = true;
+      _checkP2PReady();
+    }
   }
 
   void _checkP2PReady() {
@@ -366,9 +375,14 @@ class MatchTransport {
       _p2pWatchdog?.cancel();
       opponentConnected = true;
       opponentEverJoined = true;
-      if (mode != TransportMode.p2pDirect) {
+      final becameDirect = mode != TransportMode.p2pDirect;
+      if (becameDirect) {
         mode = TransportMode.p2pDirect;
         onNotice('Connected directly Peer-to-Peer (zero relay latency).');
+      }
+      unawaited(_flushPendingOutbound());
+      if (becameDirect) {
+        onPeerReady?.call();
       }
       _notify();
     }
@@ -575,6 +589,8 @@ class MatchTransport {
         ..on<lk.ParticipantConnectedEvent>((_) {
           opponentConnected = true;
           opponentEverJoined = true;
+          unawaited(_flushPendingOutbound());
+          onPeerReady?.call();
           _notify();
         })
         ..on<lk.TrackSubscribedEvent>((event) {
@@ -636,6 +652,10 @@ class MatchTransport {
       mode = TransportMode.livekitCloud;
       isReady = true;
       onNotice('Connected via LiveKit Cloud relay.');
+      unawaited(_flushPendingOutbound());
+      if (opponentConnected) {
+        onPeerReady?.call();
+      }
       _notify();
     } catch (e) {
       if (_disposed) return;
@@ -655,23 +675,53 @@ class MatchTransport {
     _notify();
   }
 
-  Future<void> sendData(Map<String, dynamic> data) async {
-    final text = jsonEncode(data);
+  Future<void> _flushPendingOutbound() async {
+    if (_disposed || _pendingOutbound.isEmpty) return;
+    final queued = List<String>.from(_pendingOutbound);
+    _pendingOutbound.clear();
+    for (final text in queued) {
+      final sent = await _sendRaw(text);
+      if (!sent && _pendingOutbound.length < 32) {
+        _pendingOutbound.add(text);
+      }
+    }
+  }
+
+  Future<bool> _sendRaw(String text) async {
     if (mode == TransportMode.livekitCloud) {
       final lp = _lkRoom?.localParticipant;
       if (lp != null) {
         try {
           await lp.publishData(utf8.encode(text), reliable: true);
-        } catch (_) {}
+          return true;
+        } catch (_) {
+          return false;
+        }
       }
-      return;
+      return false;
     }
 
     if (_dc != null && _dc!.state == rtc.RTCDataChannelState.RTCDataChannelOpen) {
       try {
         await _dc!.send(rtc.RTCDataChannelMessage(text));
-      } catch (_) {}
+        return true;
+      } catch (_) {
+        return false;
+      }
     }
+    return false;
+  }
+
+  Future<bool> sendData(Map<String, dynamic> data) async {
+    final text = jsonEncode(data);
+    final sent = await _sendRaw(text);
+    if (!sent && _pendingOutbound.length < 32) {
+      final type = data['type'];
+      if (type == 'move' || type == 'action' || type == 'sync_state' || type == 'sync_request') {
+        _pendingOutbound.add(text);
+      }
+    }
+    return sent;
   }
 
   Future<void> setMicrophoneMuted(bool mute) async {

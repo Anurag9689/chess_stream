@@ -53,14 +53,18 @@ class _SessionScreenState extends State<SessionScreen> {
   bool _showChessButtons = true;
   bool _showPopover = false;
 
-  // Chess clocks: Black (Opponent) and White (User)
-  late Duration _whiteTime;
-  late Duration _blackTime;
+  // Chess clocks tracked in milliseconds + monotonic turn-start timestamp
+  // so browser tab throttling cannot drift clock times.
+  late int _whiteMs;
+  late int _blackMs;
+  int? _turnStartedAtMs;
   Timer? _chessClockTimer;
 
-  bool _whiteFirstMoveMade = false;
-  bool _blackFirstMoveMade = false;
   int _lastMoveCount = 0;
+  String _lastValidPgn = '';
+  String _lastValidFen = '';
+  bool _applyingRemoteState = false;
+  bool _timeoutBroadcasted = false;
 
   // Dynamic Layout heights / widths
   double? _opponentHeight;
@@ -74,6 +78,41 @@ class _SessionScreenState extends State<SessionScreen> {
 
   final TextEditingController _chatInputController = TextEditingController();
 
+  bool get _isUserWhite => widget.playerColor.toLowerCase() == 'white';
+  bool get _isWhiteTurn => _boardController.game.turn == chess.Color.WHITE;
+  bool get _isUserTurn => _isWhiteTurn == _isUserWhite;
+  bool get _canUserMove =>
+      !_isGameOver &&
+      !_isConnecting &&
+      _transport.opponentConnected &&
+      _isUserTurn;
+
+  bool get _isClockRunning =>
+      !_isGameOver &&
+      !_isConnecting &&
+      _transport.opponentConnected &&
+      _lastMoveCount >= 1 &&
+      _turnStartedAtMs != null;
+
+  int get _liveWhiteMs {
+    if (_isClockRunning && _isWhiteTurn) {
+      final elapsed = DateTime.now().millisecondsSinceEpoch - _turnStartedAtMs!;
+      return max(0, _whiteMs - max(0, elapsed));
+    }
+    return max(0, _whiteMs);
+  }
+
+  int get _liveBlackMs {
+    if (_isClockRunning && !_isWhiteTurn) {
+      final elapsed = DateTime.now().millisecondsSinceEpoch - _turnStartedAtMs!;
+      return max(0, _blackMs - max(0, elapsed));
+    }
+    return max(0, _blackMs);
+  }
+
+  Duration get _displayWhiteTime => Duration(milliseconds: _liveWhiteMs);
+  Duration get _displayBlackTime => Duration(milliseconds: _liveBlackMs);
+
   bool get _micMuted => _transport.micMuted;
   bool get _cameraOn => _transport.cameraOn;
   bool get _opponentMuted => _transport.opponentAudioMuted;
@@ -85,9 +124,10 @@ class _SessionScreenState extends State<SessionScreen> {
     super.initState();
     _showChat = !widget.startChatOff;
 
-    _whiteTime = Duration(minutes: widget.gameMinutes);
-    _blackTime = Duration(minutes: widget.gameMinutes);
-    _boardOrientation = widget.playerColor == 'white' ? PlayerColor.white : PlayerColor.black;
+    final initialMs = widget.gameMinutes * 60 * 1000;
+    _whiteMs = initialMs;
+    _blackMs = initialMs;
+    _boardOrientation = _isUserWhite ? PlayerColor.white : PlayerColor.black;
 
     _boardController.addListener(_onGameUpdate);
 
@@ -98,7 +138,10 @@ class _SessionScreenState extends State<SessionScreen> {
       startCameraOff: widget.startCameraOff,
       startMuted: widget.startMuted,
       onStateChanged: () {
-        if (mounted) setState(() {});
+        if (!mounted) return;
+        setState(() {
+          _refreshStatusMessage();
+        });
       },
       onDataReceived: _handleIncomingPacket,
       onNotice: (msg) {
@@ -108,41 +151,152 @@ class _SessionScreenState extends State<SessionScreen> {
         if (mounted) _showErrorSnackBar(msg);
       },
       onOpponentLeft: () {
-        if (mounted) _showErrorSnackBar("Opponent left the match.");
+        if (!mounted) return;
+        _freezeClocks();
+        setState(() {
+          _refreshStatusMessage();
+        });
+        _showErrorSnackBar("Opponent left the match.");
       },
+      onPeerReady: _onPeerReady,
     );
+    _refreshStatusMessage();
     unawaited(_transport.start());
 
-    // Chess clock decrement logic
-    _chessClockTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (!mounted || _isGameOver || _isConnecting) return;
+    // 200ms UI clock refresh based on monotonic wall-clock delta (drift-free).
+    _chessClockTimer = Timer.periodic(const Duration(milliseconds: 200), (timer) {
+      if (!mounted || !_isClockRunning) return;
+      final wMs = _liveWhiteMs;
+      final bMs = _liveBlackMs;
       setState(() {
-        final chess.Chess game = _boardController.game;
-        final bool isUserWhite = _boardOrientation == PlayerColor.white;
-
-        if (game.turn == chess.Color.WHITE) {
-          if (_whiteFirstMoveMade) {
-            _whiteTime = _whiteTime - const Duration(seconds: 1);
-            if (_whiteTime.inSeconds <= 0) {
-              _isGameOver = true;
-              _gameStatusMessage = isUserWhite
-                  ? "Opponent wins (You ran out of time)"
-                  : "You win (Opponent ran out of time)";
-            }
-          }
-        } else {
-          if (_blackFirstMoveMade) {
-            _blackTime = _blackTime - const Duration(seconds: 1);
-            if (_blackTime.inSeconds <= 0) {
-              _isGameOver = true;
-              _gameStatusMessage = isUserWhite
-                  ? "You win (Opponent ran out of time)"
-                  : "Opponent wins (You ran out of time)";
-            }
-          }
+        if (_isWhiteTurn && wMs <= 0) {
+          _whiteMs = 0;
+          _declareTimeout('white', broadcast: true);
+        } else if (!_isWhiteTurn && bMs <= 0) {
+          _blackMs = 0;
+          _declareTimeout('black', broadcast: true);
         }
       });
     });
+  }
+
+  void _onPeerReady() {
+    if (!mounted) return;
+    if (_lastMoveCount >= 1 && !_isGameOver && _turnStartedAtMs == null) {
+      _turnStartedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
+    setState(() {
+      _refreshStatusMessage();
+    });
+    // Reconcile board + clocks on initial P2P connect or mid-game LiveKit switch.
+    unawaited(_sendDataPacket({
+      'type': 'sync_request',
+      'ply': _lastMoveCount,
+    }));
+  }
+
+  void _freezeClocks() {
+    if (_isClockRunning) {
+      if (_isWhiteTurn) {
+        _whiteMs = _liveWhiteMs;
+      } else {
+        _blackMs = _liveBlackMs;
+      }
+    }
+    _turnStartedAtMs = null;
+  }
+
+  void _declareTimeout(String loserColor, {required bool broadcast}) {
+    _isGameOver = true;
+    _turnStartedAtMs = null;
+    if (loserColor == 'white') {
+      _whiteMs = 0;
+    } else {
+      _blackMs = 0;
+    }
+    final bool userLost = (loserColor == 'white') == _isUserWhite;
+    _gameStatusMessage = userLost
+        ? "Opponent wins (You ran out of time)"
+        : "You win (Opponent ran out of time)";
+    if (broadcast && !_timeoutBroadcasted) {
+      _timeoutBroadcasted = true;
+      unawaited(_sendDataPacket({
+        'type': 'action',
+        'action': 'timeout',
+        'loser': loserColor,
+        'ply': _lastMoveCount,
+      }));
+    }
+  }
+
+  void _refreshStatusMessage() {
+    if (_isGameOver) return;
+    final chess.Chess game = _boardController.game;
+    if (game.game_over) {
+      _isGameOver = true;
+      _freezeClocks();
+      if (game.in_checkmate) {
+        final winner = game.turn == chess.Color.WHITE ? "Black" : "White";
+        _gameStatusMessage = "Checkmate! $winner wins!";
+      } else if (game.in_stalemate) {
+        _gameStatusMessage = "Game Drawn (Stalemate)";
+      } else if (game.in_threefold_repetition) {
+        _gameStatusMessage = "Game Drawn (Repetition)";
+      } else if (game.insufficient_material) {
+        _gameStatusMessage = "Game Drawn (Insufficient material)";
+      } else if (game.in_draw) {
+        _gameStatusMessage = "Game Drawn!";
+      } else {
+        _gameStatusMessage = "Game Over.";
+      }
+      return;
+    }
+
+    if (!_transport.opponentConnected) {
+      _gameStatusMessage = _transport.opponentEverJoined
+          ? "Opponent disconnected — waiting..."
+          : "Waiting for opponent to join...";
+      return;
+    }
+
+    final turnColor = _isWhiteTurn ? "White" : "Black";
+    final checkSuffix = game.in_check ? " · Check!" : "";
+    _gameStatusMessage = _isUserTurn
+        ? "Your turn ($turnColor)$checkSuffix"
+        : "Opponent's turn ($turnColor)$checkSuffix";
+  }
+
+  void _loadAuthoritativeBoard({String? pgn, String? fen}) {
+    _applyingRemoteState = true;
+    try {
+      if (pgn != null && pgn.trim().isNotEmpty) {
+        _boardController.resetBoard();
+        _boardController.loadPGN(pgn);
+        if (fen == null || fen.trim().isEmpty || _boardController.getFen() == fen) {
+          return;
+        }
+      }
+      if (fen != null && fen.trim().isNotEmpty) {
+        _boardController.loadFen(fen);
+      } else {
+        _boardController.resetBoard();
+      }
+    } finally {
+      _applyingRemoteState = false;
+    }
+  }
+
+  void _sendSyncState() {
+    unawaited(_sendDataPacket({
+      'type': 'sync_state',
+      'ply': _lastMoveCount,
+      'fen': _boardController.getFen(),
+      'pgn': _boardController.game.pgn(),
+      'white_ms': _liveWhiteMs,
+      'black_ms': _liveBlackMs,
+      'game_over': _isGameOver,
+      'status': _gameStatusMessage,
+    }));
   }
 
   @override
@@ -158,40 +312,159 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   void _handleIncomingPacket(Map<String, dynamic> json) {
+    if (!mounted) return;
     try {
       final type = json['type'];
 
       if (type == 'move') {
-        final from = json['from'];
-        final to = json['to'];
+        final from = json['from'] as String?;
+        final to = json['to'] as String?;
+        final promo = (json['promotion'] as String? ?? '').trim().toLowerCase();
+        final fen = json['fen'] as String?;
+        final pgn = json['pgn'] as String?;
+        final int incomingPly = (json['ply'] as num?)?.toInt() ?? (_lastMoveCount + 1);
+        final int? incomingWhiteMs = (json['white_ms'] as num?)?.toInt();
+        final int? incomingBlackMs = (json['black_ms'] as num?)?.toInt();
 
-        final chess.Chess game = _boardController.game;
-        final bool isWhiteTurn = game.turn == chess.Color.WHITE;
-        final bool isUserWhite = _boardOrientation == PlayerColor.white;
-        final bool isOpponentTurn = isWhiteTurn != isUserWhite;
+        // Ignore duplicate/stale moves.
+        if (incomingPly <= _lastMoveCount) return;
 
-        if (isOpponentTurn) {
-          _boardController.makeMove(from: from, to: to);
+        // If we somehow missed an intermediate move (e.g. during transport switch),
+        // snap directly to the sender's authoritative PGN/FEN + clocks.
+        if (incomingPly > _lastMoveCount + 1) {
+          _loadAuthoritativeBoard(pgn: pgn, fen: fen);
+          setState(() {
+            _lastMoveCount = incomingPly;
+            _lastValidPgn = _boardController.game.pgn();
+            _lastValidFen = _boardController.getFen();
+            if (incomingWhiteMs != null) _whiteMs = max(0, incomingWhiteMs);
+            if (incomingBlackMs != null) _blackMs = max(0, incomingBlackMs);
+            _turnStartedAtMs = DateTime.now().millisecondsSinceEpoch;
+            _refreshStatusMessage();
+          });
+          return;
+        }
+
+        // Reject move if it isn't actually opponent's turn; request full sync instead.
+        if (_isUserTurn) {
+          unawaited(_sendDataPacket({'type': 'sync_request', 'ply': _lastMoveCount}));
+          return;
+        }
+
+        if (from == null || to == null) return;
+
+        _applyingRemoteState = true;
+        try {
+          if (promo.isNotEmpty) {
+            _boardController.makeMoveWithPromotion(
+              from: from,
+              to: to,
+              pieceToPromoteTo: promo,
+            );
+          } else {
+            _boardController.makeMove(from: from, to: to);
+          }
+        } finally {
+          _applyingRemoteState = false;
+        }
+
+        // Verify FEN matches sender's board exactly; self-heal if any discrepancy.
+        if (fen != null && fen.isNotEmpty && _boardController.getFen() != fen) {
+          _loadAuthoritativeBoard(pgn: pgn, fen: fen);
+        }
+
+        setState(() {
+          _lastMoveCount = incomingPly;
+          _lastValidPgn = _boardController.game.pgn();
+          _lastValidFen = _boardController.getFen();
+          if (incomingWhiteMs != null) {
+            _whiteMs = max(0, incomingWhiteMs);
+          }
+          if (incomingBlackMs != null) {
+            _blackMs = max(0, incomingBlackMs);
+          }
+          _turnStartedAtMs = DateTime.now().millisecondsSinceEpoch;
+          _refreshStatusMessage();
+        });
+      } else if (type == 'sync_request') {
+        final int peerPly = (json['ply'] as num?)?.toInt() ?? 0;
+        if (_lastMoveCount > peerPly || (_lastMoveCount == peerPly && widget.isHost) || _isGameOver) {
+          _sendSyncState();
+        }
+      } else if (type == 'sync_state') {
+        final int peerPly = (json['ply'] as num?)?.toInt() ?? 0;
+        final String? fen = json['fen'] as String?;
+        final String? pgn = json['pgn'] as String?;
+        final int? peerWhiteMs = (json['white_ms'] as num?)?.toInt();
+        final int? peerBlackMs = (json['black_ms'] as num?)?.toInt();
+        final bool peerGameOver = json['game_over'] == true;
+        final String? peerStatus = json['status'] as String?;
+
+        final bool shouldAdoptBoard =
+            peerPly > _lastMoveCount ||
+            (peerPly == _lastMoveCount &&
+                fen != null &&
+                fen.isNotEmpty &&
+                _boardController.getFen() != fen);
+
+        if (shouldAdoptBoard) {
+          _loadAuthoritativeBoard(pgn: pgn, fen: fen);
+        }
+
+        if (peerPly > _lastMoveCount ||
+            (peerPly == _lastMoveCount && !widget.isHost) ||
+            (peerGameOver && !_isGameOver)) {
+          setState(() {
+            if (peerPly > _lastMoveCount) {
+              _lastMoveCount = peerPly;
+            }
+            _lastValidPgn = _boardController.game.pgn();
+            _lastValidFen = _boardController.getFen();
+            if (peerWhiteMs != null) _whiteMs = max(0, peerWhiteMs);
+            if (peerBlackMs != null) _blackMs = max(0, peerBlackMs);
+            if (peerGameOver) {
+              _isGameOver = true;
+              _turnStartedAtMs = null;
+              if (peerStatus != null && peerStatus.isNotEmpty) {
+                _gameStatusMessage = peerStatus;
+              }
+            } else {
+              _turnStartedAtMs =
+                  _lastMoveCount >= 1 ? DateTime.now().millisecondsSinceEpoch : null;
+              _refreshStatusMessage();
+            }
+          });
         }
       } else if (type == 'chat') {
         final message = json['message'];
-        setState(() {
-          _messages.add({
-            "user": "Opponent",
-            "msg": message,
+        if (message is String) {
+          setState(() {
+            _messages.add({
+              "user": "Opponent",
+              "msg": message,
+            });
           });
-        });
+        }
       } else if (type == 'action') {
         final action = json['action'];
         if (action == 'resign') {
+          _freezeClocks();
           setState(() {
             _isGameOver = true;
             _gameStatusMessage = "You win (Opponent resigned)";
           });
           _showActionNotification("Opponent resigned. You win!");
+        } else if (action == 'timeout') {
+          final loser = json['loser'] as String?;
+          if (loser == 'white' || loser == 'black') {
+            setState(() {
+              _declareTimeout(loser!, broadcast: false);
+            });
+          }
         } else if (action == 'draw_offer') {
-          _showReceiveDrawOfferDialog();
+          if (!_isGameOver) _showReceiveDrawOfferDialog();
         } else if (action == 'draw_accept') {
+          _freezeClocks();
           setState(() {
             _isGameOver = true;
             _gameStatusMessage = "Game Drawn (Agreement)";
@@ -242,6 +515,7 @@ class _SessionScreenState extends State<SessionScreen> {
           ElevatedButton(
             onPressed: () {
               Navigator.pop(context);
+              _freezeClocks();
               _sendAction('draw_accept');
               setState(() {
                 _isGameOver = true;
@@ -268,53 +542,61 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   void _onGameUpdate() {
-    if (!mounted) return;
-    setState(() {
-      final chess.Chess game = _boardController.game;
+    if (!mounted || _applyingRemoteState) return;
+    final chess.Chess game = _boardController.game;
+    final int currentMoveCount = game.history.length;
 
-      final int currentMoveCount = game.history.length;
-      if (currentMoveCount > _lastMoveCount) {
-        final bool justPlayedColorIsWhite = game.turn == chess.Color.BLACK;
-        final bool isUserWhite = _boardOrientation == PlayerColor.white;
-        final bool isLocalMove = justPlayedColorIsWhite == isUserWhite;
+    if (currentMoveCount > _lastMoveCount) {
+      final bool justPlayedColorIsWhite = game.turn == chess.Color.BLACK;
+      final bool isAuthorizedLocalMove =
+          !_isGameOver &&
+          _transport.opponentConnected &&
+          justPlayedColorIsWhite == _isUserWhite;
 
-        if (justPlayedColorIsWhite) {
-          _whiteFirstMoveMade = true;
-          _whiteTime += Duration(seconds: widget.incrementSeconds);
-        } else {
-          _blackFirstMoveMade = true;
-          _blackTime += Duration(seconds: widget.incrementSeconds);
-        }
-
-        if (isLocalMove) {
-          final lastMove = game.history.last.move;
-          final promo = lastMove.promotion;
-          _sendDataPacket({
-            "type": "move",
-            "from": chess.Chess.algebraic(lastMove.from),
-            "to": chess.Chess.algebraic(lastMove.to),
-            "promotion": promo != null ? promo.name : "",
-          });
-        }
-
-        _lastMoveCount = currentMoveCount;
+      if (!isAuthorizedLocalMove) {
+        // Belt-and-suspenders guard: revert any out-of-turn / disconnected move immediately.
+        _loadAuthoritativeBoard(
+          pgn: _lastMoveCount > 0 ? _lastValidPgn : null,
+          fen: _lastMoveCount > 0 ? _lastValidFen : null,
+        );
+        return;
       }
 
-      if (game.game_over) {
-        _isGameOver = true;
-        if (game.in_checkmate) {
-          final winner = game.turn == chess.Color.WHITE ? "Black" : "White";
-          _gameStatusMessage = "Checkmate! $winner wins!";
-        } else if (game.in_draw) {
-          _gameStatusMessage = "Game Drawn!";
-        } else {
-          _gameStatusMessage = "Game Over.";
-        }
+      final int nowMs = DateTime.now().millisecondsSinceEpoch;
+      final int elapsedMs = (_lastMoveCount >= 1 && _turnStartedAtMs != null)
+          ? max(0, nowMs - _turnStartedAtMs!)
+          : 0;
+      final int incMs = widget.incrementSeconds * 1000;
+
+      if (justPlayedColorIsWhite) {
+        _whiteMs = max(0, _whiteMs - elapsedMs) + (_lastMoveCount >= 1 ? incMs : 0);
       } else {
-        _isGameOver = false;
-        final turnStr = game.turn == chess.Color.WHITE ? "White" : "Black";
-        _gameStatusMessage = "$turnStr to move";
+        _blackMs = max(0, _blackMs - elapsedMs) + incMs;
       }
+
+      final lastMove = game.history.last.move;
+      final promo = lastMove.promotion;
+      final int newPly = currentMoveCount;
+      _lastMoveCount = newPly;
+      _lastValidPgn = game.pgn();
+      _lastValidFen = _boardController.getFen();
+      _turnStartedAtMs = nowMs;
+
+      unawaited(_sendDataPacket({
+        "type": "move",
+        "ply": newPly,
+        "from": chess.Chess.algebraic(lastMove.from),
+        "to": chess.Chess.algebraic(lastMove.to),
+        "promotion": promo != null ? promo.name : "",
+        "fen": _boardController.getFen(),
+        "pgn": game.pgn(),
+        "white_ms": _whiteMs,
+        "black_ms": _blackMs,
+      }));
+    }
+
+    setState(() {
+      _refreshStatusMessage();
     });
   }
 
@@ -422,8 +704,15 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   String _formatDuration(Duration d) {
-    String minutes = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-    String seconds = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    final totalMs = max(0, d.inMilliseconds);
+    if (totalMs < 10000) {
+      final secs = (totalMs ~/ 1000).toString().padLeft(2, '0');
+      final tenths = (totalMs % 1000) ~/ 100;
+      return "00:$secs.$tenths";
+    }
+    final totalSecs = (totalMs + 999) ~/ 1000;
+    final minutes = (totalSecs ~/ 60).toString().padLeft(2, '0');
+    final seconds = (totalSecs % 60).toString().padLeft(2, '0');
     return "$minutes:$seconds";
   }
 
@@ -496,6 +785,7 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   void _resign() {
+    if (_isGameOver) return;
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
@@ -510,6 +800,7 @@ class _SessionScreenState extends State<SessionScreen> {
           TextButton(
             onPressed: () {
               Navigator.pop(context);
+              _freezeClocks();
               setState(() {
                 _isGameOver = true;
                 _gameStatusMessage = "Opponent wins (You resigned)";
@@ -524,6 +815,7 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   void _offerDraw() {
+    if (_isGameOver) return;
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
@@ -607,7 +899,6 @@ class _SessionScreenState extends State<SessionScreen> {
       );
     }
 
-    final bool isWhiteTurn = _boardController.game.turn == chess.Color.WHITE;
     final bool isPortrait = MediaQuery.of(context).orientation == Orientation.portrait;
 
     return Scaffold(
@@ -742,9 +1033,9 @@ class _SessionScreenState extends State<SessionScreen> {
                                 children: [
                                   // Opponent Profile Row + Shareable Room Code pill
                                   _buildPlayerProfileRow(
-                                    name: widget.isHost ? "Opponent (Joiner)" : "Host Player",
-                                    timer: _boardOrientation == PlayerColor.white ? _blackTime : _whiteTime,
-                                    isActive: (_boardOrientation == PlayerColor.white ? !isWhiteTurn : isWhiteTurn) && !_isGameOver,
+                                    name: "Opponent (${_isUserWhite ? 'BLACK' : 'WHITE'})",
+                                    timer: _isUserWhite ? _displayBlackTime : _displayWhiteTime,
+                                    isActive: !_isUserTurn && _isClockRunning,
                                     color: Colors.purple,
                                     middleWidget: GestureDetector(
                                       onTap: () async {
@@ -812,10 +1103,14 @@ class _SessionScreenState extends State<SessionScreen> {
                                                         aspectRatio: 1.0,
                                                         child: ClipRRect(
                                                           borderRadius: BorderRadius.circular(8),
-                                                          child: ChessBoard(
-                                                            controller: _boardController,
-                                                            boardColor: BoardColor.orange,
-                                                            boardOrientation: _boardOrientation,
+                                                          child: AbsorbPointer(
+                                                            absorbing: !_canUserMove,
+                                                            child: ChessBoard(
+                                                              controller: _boardController,
+                                                              enableUserMoves: _canUserMove,
+                                                              boardColor: BoardColor.orange,
+                                                              boardOrientation: _boardOrientation,
+                                                            ),
                                                           ),
                                                         ),
                                                       ),
@@ -934,10 +1229,14 @@ class _SessionScreenState extends State<SessionScreen> {
                                                         aspectRatio: 1.0,
                                                         child: ClipRRect(
                                                           borderRadius: BorderRadius.circular(8),
-                                                          child: ChessBoard(
-                                                            controller: _boardController,
-                                                            boardColor: BoardColor.orange,
-                                                            boardOrientation: _boardOrientation,
+                                                          child: AbsorbPointer(
+                                                            absorbing: !_canUserMove,
+                                                            child: ChessBoard(
+                                                              controller: _boardController,
+                                                              enableUserMoves: _canUserMove,
+                                                              boardColor: BoardColor.orange,
+                                                              boardOrientation: _boardOrientation,
+                                                            ),
                                                           ),
                                                         ),
                                                       ),
@@ -1058,8 +1357,8 @@ class _SessionScreenState extends State<SessionScreen> {
                                   // Your Profile Row
                                   _buildPlayerProfileRow(
                                     name: "You (${widget.playerColor.toUpperCase()})",
-                                    timer: _boardOrientation == PlayerColor.white ? _whiteTime : _blackTime,
-                                    isActive: (_boardOrientation == PlayerColor.white ? isWhiteTurn : !isWhiteTurn) && !_isGameOver,
+                                    timer: _isUserWhite ? _displayWhiteTime : _displayBlackTime,
+                                    isActive: _isUserTurn && _isClockRunning,
                                     color: const Color(0xFF06B6D4),
                                     middleWidget: BubbleButton(
                                       icon: Icons.keyboard_arrow_down,
