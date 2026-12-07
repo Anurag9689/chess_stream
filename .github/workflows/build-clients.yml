@@ -1,10 +1,14 @@
-name: Build Web & Android Release
+name: Build, Deploy Web & Release Android APK
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   backend-test:
@@ -20,7 +24,8 @@ jobs:
       - run: go vet ./...
       - run: go test -race -count=1 -v ./...
 
-  build-web:
+  build-and-deploy-web:
+    needs: backend-test
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -34,8 +39,8 @@ jobs:
       - run: flutter pub get
       - name: Build Flutter Web Release
         env:
-          BACKEND_URL: ${{ vars.BACKEND_URL || 'https://chess-api.example.com' }}
-          TURNSTILE_SITE_KEY: ${{ vars.TURNSTILE_SITE_KEY || '' }}
+          BACKEND_URL: ${{ vars.BACKEND_URL || 'https://chess-api.feignbird.live' }}
+          TURNSTILE_SITE_KEY: ${{ vars.TURNSTILE_SITE_KEY || '0x4AAAAAAGlChIJtgO7jlxiQ' }}
         run: |
           flutter build web --release \
             --dart-define=BACKEND_URL="${BACKEND_URL}" \
@@ -44,9 +49,31 @@ jobs:
         with:
           name: chess-stream-web
           path: chess_stream_app/build/web
+      - name: Check Cloudflare Pages Secrets
+        id: cf_check
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_API_TOKEN" ] && [ -n "$CF_ACCOUNT_ID" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Cloudflare Pages auto-deploy: set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repo secrets to enable."
+          fi
+      - name: Deploy Flutter Web to Cloudflare Pages
+        if: steps.cf_check.outputs.enabled == 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy chess_stream_app/build/web --project-name=${{ vars.CF_PAGES_PROJECT || 'chess-stream-arena' }} --branch=main
 
-  build-android-apk:
+  build-and-release-apk:
+    needs: backend-test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: chess_stream_app
@@ -55,7 +82,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -63,11 +90,44 @@ jobs:
       - run: flutter pub get
       - name: Build Android Release APK
         env:
-          BACKEND_URL: ${{ vars.BACKEND_URL || 'https://chess-api.example.com' }}
+          BACKEND_URL: ${{ vars.BACKEND_URL || 'https://chess-api.feignbird.live' }}
         run: |
           flutter build apk --release \
             --dart-define=BACKEND_URL="${BACKEND_URL}"
+      - name: Package Release Assets
+        working-directory: .
+        run: |
+          mkdir -p dist
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ASSET="chess-stream-arena-${GITHUB_REF_NAME}.apk"
+          else
+            ASSET="chess-stream-arena.apk"
+          fi
+          cp chess_stream_app/build/app/outputs/flutter-apk/app-release.apk "dist/${ASSET}"
+          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+          ls -lh dist/
       - uses: actions/upload-artifact@v4
         with:
           name: chess-stream-android-apk
-          path: chess_stream_app/build/app/outputs/flutter-apk/app-release.apk
+          path: dist/*
+      - name: Publish Versioned GitHub Release (v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          make_latest: true
+          files: dist/*
+      - name: Update Rolling Latest GitHub Release (main)
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Chess Stream Arena (Latest Android APK)
+          body: |
+            Automated Android release APK built from commit `${{ github.sha }}`.
+
+            - Direct APK download: `chess-stream-arena.apk`
+            - Verify integrity: `chess-stream-arena.apk.sha256`
+            - Web app: https://chess.feignbird.live
+          make_latest: true
+          files: dist/*

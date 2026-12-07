@@ -77,20 +77,22 @@ Deploy binary from `chess_stream_backend/`:
 GCP_PROJECT=<your-project-id> ./deploy/deploy-to-gcp.sh
 ```
 
-### 5. Build & Host Flutter Web + Android APK
-**Web (Cloudflare Pages / Vercel):**
+### 5. Automatic CI/CD for Flutter Web + Android APK (GitHub Actions)
+Every push to `main` (and any `v*` tag) triggers `.github/workflows/build-clients.yml`:
+1. **Go Backend Tests:** Runs `go vet` and `go test -race`.
+2. **Flutter Web -> Automatic Cloudflare Pages Deploy:** Builds `build/web` with `BACKEND_URL` & `TURNSTILE_SITE_KEY` and deploys straight to your Cloudflare Pages project using `cloudflare/wrangler-action@v3` once you add these GitHub Repo Secrets (**Settings -> Secrets and variables -> Actions**):
+   - `CLOUDFLARE_API_TOKEN` (Cloudflare API token with **Account -> Cloudflare Pages -> Edit**)
+   - `CLOUDFLARE_ACCOUNT_ID` (from your Cloudflare dashboard URL / Pages overview)
+   - Optional Repo Variables (`Variables` tab): `CF_PAGES_PROJECT` (default `chess-stream-arena`), `BACKEND_URL`, `TURNSTILE_SITE_KEY`.
+3. **Android Release APK -> Automatic GitHub Release:** Builds on Java 21 + Flutter stable and automatically publishes/updates the downloadable `chess-stream-arena.apk` (+ `.sha256`) under **GitHub Releases (`latest` on `main`, permanent versioned releases on `v*` tags)** using built-in `GITHUB_TOKEN` — zero extra secrets needed.
+
+*(Manual local fallback commands if ever needed:)*
 ```bash
 cd chess_stream_app
 flutter build web --release \
   --dart-define=BACKEND_URL=https://chess-api.yourdomain.com \
   --dart-define=TURNSTILE_SITE_KEY=<your-turnstile-site-key>
-```
-Deploy `chess_stream_app/build/web` to Cloudflare Pages (`chess.yourdomain.com`) or Vercel.
 
-**Android Release APK (GitHub Releases):**
-```bash
-cd chess_stream_app
 flutter build apk --release \
   --dart-define=BACKEND_URL=https://chess-api.yourdomain.com
-# Output: build/app/outputs/flutter-apk/app-release.apk
 ```
