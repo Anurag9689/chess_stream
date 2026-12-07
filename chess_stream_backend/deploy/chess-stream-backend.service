@@ -1,0 +1,39 @@
+[Unit]
+Description=Chess Stream Arena Go Coordinator (Auth, Matchmaking, P2P Signaling & LiveKit Fallback)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=chess
+Group=chess
+WorkingDirectory=/opt/chess-stream
+EnvironmentFile=/etc/chess/backend.env
+Environment=GOMEMLIMIT=96MiB
+ExecStart=/opt/chess-stream/chess-stream-backend
+Restart=always
+RestartSec=2
+TimeoutStopSec=10
+
+# Strict resource isolation so traffic spikes cannot affect co-hosted services
+MemoryMax=128M
+CPUQuota=50%
+TasksMax=64
+LimitNOFILE=4096
+
+# Hardened OS sandboxing (cannot read /etc/quizzer, /var/lib/quizzer, or /home)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=chess-stream-backend
+
+[Install]
+WantedBy=multi-user.target

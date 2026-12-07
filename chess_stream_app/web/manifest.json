@@ -1,11 +1,11 @@
 {
-    "name": "chess_stream_app",
-    "short_name": "chess_stream_app",
+    "name": "Chess Stream Arena",
+    "short_name": "Chess Stream",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#0F172A",
+    "theme_color": "#7C3AED",
+    "description": "Real-time 1v1 live video and chess streaming arena over WebRTC.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

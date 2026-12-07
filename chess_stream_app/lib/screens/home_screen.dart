@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
+import '../services/auth_service.dart';
 import 'create_session_screen.dart';
+import 'entry_screen_1.dart';
 import 'session_screen.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -16,6 +18,16 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   bool _isSearching = false;
 
+  Future<void> _handleUnauthorized() async {
+    await AuthService.clearSession();
+    if (!mounted) return;
+    _showErrorSnackBar('Session expired. Please complete the quick security check.');
+    Navigator.pushReplacement(
+      context,
+      MaterialPageRoute(builder: (context) => const EntryScreen1()),
+    );
+  }
+
   Future<void> _findRandomSession() async {
     setState(() {
       _isSearching = true;
@@ -23,12 +35,18 @@ class _HomeScreenState extends State<HomeScreen> {
 
     try {
       final backendUrl = AppConfig.backendUrl;
+      final headers = await AuthService.authHeaders();
       final response = await http.post(
         Uri.parse('$backendUrl/api/session/find_random'),
-        headers: {'Content-Type': 'application/json'},
+        headers: headers,
       );
 
       if (!mounted) return;
+
+      if (response.statusCode == 401) {
+        await _handleUnauthorized();
+        return;
+      }
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
@@ -39,8 +57,7 @@ class _HomeScreenState extends State<HomeScreen> {
               builder: (context) => SessionScreen(
                 isHost: false,
                 roomId: data['room_id'],
-                livekitUrl: AppConfig.formatLiveKitUrl(data['livekit_url']),
-                token: data['token'],
+                livekitAvailable: data['livekit_available'] == true,
                 playerColor: data['color'],
                 gameMinutes: data['game_minutes'] ?? 10,
                 incrementSeconds: data['increment_seconds'] ?? 0,
@@ -125,7 +142,7 @@ class _HomeScreenState extends State<HomeScreen> {
               keyboardType: TextInputType.text,
               textAlign: TextAlign.center,
               decoration: InputDecoration(
-                hintText: 'room_123456',
+                hintText: 'cs-k9m4p2x7q1',
                 hintStyle: TextStyle(color: Colors.white.withOpacity(0.3)),
                 filled: true,
                 fillColor: const Color(0xFF0F172A),
@@ -168,13 +185,19 @@ class _HomeScreenState extends State<HomeScreen> {
 
     try {
       final backendUrl = AppConfig.backendUrl;
+      final headers = await AuthService.authHeaders();
       final response = await http.post(
         Uri.parse('$backendUrl/api/session/join'),
-        headers: {'Content-Type': 'application/json'},
+        headers: headers,
         body: jsonEncode({'room_id': roomId}),
       );
 
       if (!mounted) return;
+
+      if (response.statusCode == 401) {
+        await _handleUnauthorized();
+        return;
+      }
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
@@ -184,9 +207,8 @@ class _HomeScreenState extends State<HomeScreen> {
             builder: (context) => SessionScreen(
               isHost: false,
               roomId: data['room_id'],
-              livekitUrl: AppConfig.formatLiveKitUrl(data['livekit_url']),
-              token: data['token'],
               playerColor: data['color'],
+              livekitAvailable: data['livekit_available'] == true,
               gameMinutes: data['game_minutes'] ?? 10,
               incrementSeconds: data['increment_seconds'] ?? 0,
               startMuted: false,
@@ -239,8 +261,11 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
         child: SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 16.0),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 520),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 16.0),
             child: _isSearching
                 ? Center(
                     child: Column(
@@ -332,9 +357,26 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
 
+                      const SizedBox(height: 16),
+
+                      TextButton.icon(
+                        onPressed: _showJoinDialog,
+                        icon: const Icon(Icons.key_rounded, size: 18, color: Color(0xFF06B6D4)),
+                        label: const Text(
+                          'Join with Private Room Code',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFF06B6D4),
+                          ),
+                        ),
+                      ),
+
                       const Spacer(),
                     ],
                   ),
+              ),
+            ),
           ),
         ),
       ),

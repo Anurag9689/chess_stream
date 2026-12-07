@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
+import '../services/auth_service.dart';
+import 'entry_screen_1.dart';
 import 'session_screen.dart';
 
 class CreateSessionScreen extends StatefulWidget {
@@ -27,9 +29,10 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
 
     try {
       final backendUrl = AppConfig.backendUrl;
+      final headers = await AuthService.authHeaders();
       final response = await http.post(
         Uri.parse('$backendUrl/api/session/create'),
-        headers: {'Content-Type': 'application/json'},
+        headers: headers,
         body: jsonEncode({
           'game_minutes': _minutes,
           'increment_seconds': _incrementSeconds,
@@ -41,6 +44,18 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
 
       if (!mounted) return;
 
+      if (response.statusCode == 401) {
+        await AuthService.clearSession();
+        if (!mounted) return;
+        _showErrorSnackBar('Session expired. Please complete the quick security check.');
+        Navigator.pushAndRemoveUntil(
+          context,
+          MaterialPageRoute(builder: (context) => const EntryScreen1()),
+          (_) => false,
+        );
+        return;
+      }
+
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
         Navigator.push(
@@ -49,8 +64,7 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
             builder: (context) => SessionScreen(
               isHost: true,
               roomId: data['room_id'],
-              livekitUrl: AppConfig.formatLiveKitUrl(data['livekit_url']),
-              token: data['token'],
+              livekitAvailable: data['livekit_available'] == true,
               playerColor: data['color'],
               gameMinutes: data['game_minutes'] ?? _minutes,
               incrementSeconds: data['increment_seconds'] ?? _incrementSeconds,
@@ -119,8 +133,11 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
                     ],
                   ),
                 )
-              : Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 16.0),
+              : Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 520),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 16.0),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -323,6 +340,8 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
                       ),
                       const SizedBox(height: 20),
                     ],
+                  ),
+                    ),
                   ),
                 ),
         ),

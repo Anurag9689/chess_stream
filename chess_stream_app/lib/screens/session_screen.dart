@@ -1,19 +1,18 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_chess_board/flutter_chess_board.dart' hide Color;
 import 'package:chess/chess.dart' as chess;
-import 'package:livekit_client/livekit_client.dart';
-import 'package:permission_handler/permission_handler.dart';
+import '../services/auth_service.dart';
+import '../services/match_transport.dart';
 import '../widgets/bubble_button.dart';
 import '../widgets/speech_bubble_painter.dart';
 
 class SessionScreen extends StatefulWidget {
   final bool isHost;
   final String roomId;
-  final String livekitUrl;
-  final String token;
+  final bool livekitAvailable;
   final String playerColor;
   final int gameMinutes;
   final int incrementSeconds;
@@ -25,8 +24,7 @@ class SessionScreen extends StatefulWidget {
     super.key,
     required this.isHost,
     required this.roomId,
-    required this.livekitUrl,
-    required this.token,
+    this.livekitAvailable = false,
     required this.playerColor,
     this.gameMinutes = 10,
     this.incrementSeconds = 0,
@@ -45,18 +43,8 @@ class _SessionScreenState extends State<SessionScreen> {
   bool _isGameOver = false;
   String _gameStatusMessage = "White's turn";
 
-  // LiveKit WebRTC state
-  Room? _room;
-  EventsListener<RoomEvent>? _roomListener;
-  VideoTrack? _localVideoTrack;
-  VideoTrack? _remoteVideoTrack;
-  bool _isConnecting = true;
-  String? _connectionError;
-
-  // State controls
-  bool _micMuted = false;
-  bool _cameraOn = true;
-  bool _opponentMuted = false;
+  // Hybrid Direct P2P -> LiveKit Cloud Fallback transport
+  late final MatchTransport _transport;
 
   // Panel Visibilities
   bool _showOpponentFeed = true;
@@ -86,23 +74,44 @@ class _SessionScreenState extends State<SessionScreen> {
 
   final TextEditingController _chatInputController = TextEditingController();
 
+  bool get _micMuted => _transport.micMuted;
+  bool get _cameraOn => _transport.cameraOn;
+  bool get _opponentMuted => _transport.opponentAudioMuted;
+  bool get _isConnecting => !_transport.isReady;
+  String? get _connectionError => _transport.fatalError;
+
   @override
   void initState() {
     super.initState();
-    _micMuted = widget.startMuted;
-    _cameraOn = !widget.startCameraOff;
     _showChat = !widget.startChatOff;
 
     _whiteTime = Duration(minutes: widget.gameMinutes);
     _blackTime = Duration(minutes: widget.gameMinutes);
-
-    // Apply randomly selected color from backend
     _boardOrientation = widget.playerColor == 'white' ? PlayerColor.white : PlayerColor.black;
 
     _boardController.addListener(_onGameUpdate);
 
-    // Connect to LiveKit Room
-    _connectToRoom();
+    _transport = MatchTransport(
+      roomId: widget.roomId,
+      isHost: widget.isHost,
+      livekitAvailable: widget.livekitAvailable,
+      startCameraOff: widget.startCameraOff,
+      startMuted: widget.startMuted,
+      onStateChanged: () {
+        if (mounted) setState(() {});
+      },
+      onDataReceived: _handleIncomingPacket,
+      onNotice: (msg) {
+        if (mounted) _showActionNotification(msg);
+      },
+      onError: (msg) {
+        if (mounted) _showErrorSnackBar(msg);
+      },
+      onOpponentLeft: () {
+        if (mounted) _showErrorSnackBar("Opponent left the match.");
+      },
+    );
+    unawaited(_transport.start());
 
     // Chess clock decrement logic
     _chessClockTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
@@ -138,132 +147,18 @@ class _SessionScreenState extends State<SessionScreen> {
 
   @override
   void dispose() {
+    if (widget.isHost && !_transport.opponentEverJoined) {
+      unawaited(AuthService.leaveRoom(widget.roomId));
+    }
     _boardController.removeListener(_onGameUpdate);
     _chessClockTimer?.cancel();
     _chatInputController.dispose();
-    _room?.removeListener(_onRoomUpdate);
-    _room?.localParticipant?.removeListener(_onRoomUpdate);
-    _roomListener?.dispose();
-    _room?.disconnect();
+    unawaited(_transport.dispose());
     super.dispose();
   }
 
-  Future<bool> _requestMediaPermissions() async {
-    final statuses = await [
-      Permission.camera,
-      Permission.microphone,
-    ].request();
-    return statuses[Permission.camera] == PermissionStatus.granted &&
-           statuses[Permission.microphone] == PermissionStatus.granted;
-  }
-
-  Future<void> _connectToRoom() async {
-    final hasPermissions = await _requestMediaPermissions();
-    if (!hasPermissions) {
-      if (mounted) {
-        setState(() {
-          _isConnecting = false;
-          _connectionError = "Camera and Microphone permissions are required to stream.";
-        });
-      }
-      return;
-    }
-
+  void _handleIncomingPacket(Map<String, dynamic> json) {
     try {
-      _room = Room();
-      _roomListener = _room!.createListener();
-
-      _roomListener!
-        ..on<RoomDisconnectedEvent>((event) {
-          if (mounted) {
-            _showErrorSnackBar("Disconnected from stream room.");
-            Navigator.pop(context);
-          }
-        })
-        ..on<TrackSubscribedEvent>((event) {
-          if (event.track is RemoteVideoTrack) {
-            setState(() {
-              _remoteVideoTrack = event.track as RemoteVideoTrack;
-            });
-          } else if (event.track is RemoteAudioTrack) {
-            if (_opponentMuted) {
-              event.publication.unsubscribe();
-            }
-          }
-        })
-        ..on<TrackUnsubscribedEvent>((event) {
-          if (event.track is RemoteVideoTrack) {
-            setState(() {
-              if (_remoteVideoTrack == event.track) {
-                _remoteVideoTrack = null;
-              }
-            });
-          }
-        })
-        ..on<ParticipantDisconnectedEvent>((event) {
-          _showErrorSnackBar("${event.participant.identity} left the match.");
-          setState(() {
-            _remoteVideoTrack = null;
-          });
-        })
-        ..on<DataReceivedEvent>((event) {
-          _handleIncomingData(event);
-        });
-
-      await _room!.connect(widget.livekitUrl, widget.token);
-
-      if (!widget.startCameraOff) {
-        await _room!.localParticipant?.setCameraEnabled(true);
-      }
-      if (!widget.startMuted) {
-        await _room!.localParticipant?.setMicrophoneEnabled(true);
-      }
-
-      final localVideoPub = _room!.localParticipant?.videoTrackPublications.firstOrNull;
-      
-      _room!.addListener(_onRoomUpdate);
-      _room!.localParticipant?.addListener(_onRoomUpdate);
-
-      if (mounted) {
-        setState(() {
-          _localVideoTrack = localVideoPub?.track as VideoTrack?;
-          _isConnecting = false;
-        });
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _isConnecting = false;
-          _connectionError = "Failed to connect: $e";
-        });
-      }
-    }
-  }
-
-  void _onRoomUpdate() {
-    if (!mounted) return;
-    setState(() {
-      final opponent = _room?.remoteParticipants.values.firstOrNull;
-      final remoteVideoPub = opponent?.videoTrackPublications.firstOrNull;
-      if (remoteVideoPub != null && remoteVideoPub.track != null) {
-        _remoteVideoTrack = remoteVideoPub.track as VideoTrack?;
-      } else {
-        _remoteVideoTrack = null;
-      }
-
-      final localVideoPub = _room?.localParticipant?.videoTrackPublications.firstOrNull;
-      if (localVideoPub != null && localVideoPub.track != null) {
-        _localVideoTrack = localVideoPub.track as VideoTrack?;
-      } else {
-        _localVideoTrack = null;
-      }
-    });
-  }
-
-  void _handleIncomingData(DataReceivedEvent event) {
-    try {
-      final text = utf8.decode(event.data);
-      final json = jsonDecode(text);
       final type = json['type'];
 
       if (type == 'move') {
@@ -306,9 +201,7 @@ class _SessionScreenState extends State<SessionScreen> {
           _showActionNotification("Opponent declined draw offer.");
         }
       }
-    } catch (e) {
-      print("Error parsing incoming data packet: $e");
-    }
+    } catch (_) {}
   }
 
   void _showActionNotification(String msg) {
@@ -364,18 +257,7 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   Future<void> _sendDataPacket(Map<String, dynamic> data) async {
-    if (_room?.localParticipant != null) {
-      try {
-        final text = jsonEncode(data);
-        final bytes = utf8.encode(text);
-        await _room!.localParticipant!.publishData(
-          bytes,
-          reliable: true,
-        );
-      } catch (e) {
-        print("Error publishing WebRTC data: $e");
-      }
-    }
+    await _transport.sendData(data);
   }
 
   void _sendAction(String action) {
@@ -455,39 +337,15 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   void _toggleMic() async {
-    if (_room?.localParticipant != null) {
-      final newMute = !_micMuted;
-      await _room!.localParticipant!.setMicrophoneEnabled(!newMute);
-      setState(() {
-        _micMuted = newMute;
-      });
-    }
+    await _transport.setMicrophoneMuted(!_micMuted);
   }
 
   void _toggleCamera() async {
-    if (_room?.localParticipant != null) {
-      final newCamera = !_cameraOn;
-      await _room!.localParticipant!.setCameraEnabled(newCamera);
-      setState(() {
-        _cameraOn = newCamera;
-      });
-    }
+    await _transport.setCameraEnabled(!_cameraOn);
   }
 
   void _toggleOpponentMute() {
-    setState(() {
-      _opponentMuted = !_opponentMuted;
-      final opponent = _room?.remoteParticipants.values.firstOrNull;
-      if (opponent != null) {
-        for (final pub in opponent.audioTrackPublications) {
-          if (_opponentMuted) {
-            pub.unsubscribe();
-          } else {
-            pub.subscribe();
-          }
-        }
-      }
-    });
+    _transport.setOpponentAudioMuted(!_opponentMuted);
   }
 
   Widget _buildVideoFeed({
@@ -496,7 +354,7 @@ class _SessionScreenState extends State<SessionScreen> {
     required bool cameraActive,
     required double height,
     required double width,
-    required VideoTrack? track,
+    required Widget? videoWidget,
     bool isMuted = false,
   }) {
     return Container(
@@ -510,13 +368,10 @@ class _SessionScreenState extends State<SessionScreen> {
       child: Stack(
         alignment: Alignment.center,
         children: [
-          if (cameraActive && track != null)
+          if (cameraActive && videoWidget != null)
             ClipRRect(
               borderRadius: BorderRadius.circular(16),
-              child: VideoTrackRenderer(
-                track,
-                fit: VideoViewFit.cover,
-              ),
+              child: videoWidget,
             )
           else
             Icon(
@@ -759,7 +614,10 @@ class _SessionScreenState extends State<SessionScreen> {
       body: Container(
         color: const Color(0xFF0F172A),
         child: SafeArea(
-          child: LayoutBuilder(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: LayoutBuilder(
             builder: (context, constraints) {
               final double totalHeight = constraints.maxHeight;
               final double totalWidth = constraints.maxWidth;
@@ -809,14 +667,18 @@ class _SessionScreenState extends State<SessionScreen> {
                           child: Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 12.0),
                             child: _buildVideoFeed(
-                              label: "Opponent",
-                              activeColor: Colors.white,
-                              cameraActive: _remoteVideoTrack != null,
+                              label: "Opponent · ${_transport.badgeLabel}",
+                              activeColor: _transport.mode == TransportMode.p2pDirect
+                                  ? Colors.greenAccent
+                                  : _transport.mode == TransportMode.livekitCloud
+                                      ? const Color(0xFF06B6D4)
+                                      : Colors.white,
+                              cameraActive: _transport.hasRemoteVideo,
                               height: isPortrait 
                                   ? _opponentHeight! 
                                   : (_showChessButtons ? _opponentHeight! : netHeight * 0.16),
                               width: totalWidth - 24,
-                              track: _remoteVideoTrack,
+                              videoWidget: _transport.buildRemoteVideoView(),
                               isMuted: _opponentMuted,
                             ),
                           ),
@@ -878,12 +740,44 @@ class _SessionScreenState extends State<SessionScreen> {
                               Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  // Opponent Profile Row
+                                  // Opponent Profile Row + Shareable Room Code pill
                                   _buildPlayerProfileRow(
                                     name: widget.isHost ? "Opponent (Joiner)" : "Host Player",
                                     timer: _boardOrientation == PlayerColor.white ? _blackTime : _whiteTime,
                                     isActive: (_boardOrientation == PlayerColor.white ? !isWhiteTurn : isWhiteTurn) && !_isGameOver,
                                     color: Colors.purple,
+                                    middleWidget: GestureDetector(
+                                      onTap: () async {
+                                        await Clipboard.setData(ClipboardData(text: widget.roomId));
+                                        if (mounted) {
+                                          _showActionNotification("Copied room code: ${widget.roomId}");
+                                        }
+                                      },
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFF0F172A),
+                                          borderRadius: BorderRadius.circular(8),
+                                          border: Border.all(color: const Color(0xFF334155)),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              widget.roomId,
+                                              style: const TextStyle(
+                                                fontSize: 11,
+                                                fontFamily: 'monospace',
+                                                color: Color(0xFF06B6D4),
+                                                fontWeight: FontWeight.bold,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                            const Icon(Icons.copy, size: 11, color: Color(0xFF94A3B8)),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
                                   ),
                                   const SizedBox(height: 4),
                                   Center(
@@ -1253,10 +1147,10 @@ class _SessionScreenState extends State<SessionScreen> {
                                     child: _buildVideoFeed(
                                       label: "Local Feed",
                                       activeColor: const Color(0xFF06B6D4),
-                                      cameraActive: _cameraOn,
+                                      cameraActive: _cameraOn && _transport.hasLocalVideo,
                                       height: currentBottomHeight,
                                       width: _showChat ? _userVideoWidth! : (totalWidth - 24),
-                                      track: _localVideoTrack,
+                                      videoWidget: _transport.buildLocalVideoView(),
                                     ),
                                   ),
                                 ),
@@ -1533,6 +1427,8 @@ class _SessionScreenState extends State<SessionScreen> {
                 ],
               );
             },
+          ),
+            ),
           ),
         ),
       ),

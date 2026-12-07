@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import '../config/app_config.dart';
+import '../services/auth_service.dart';
+import '../widgets/turnstile_widget.dart';
 import 'entry_screen_2.dart';
 
 class EntryScreen1 extends StatefulWidget {
@@ -11,331 +14,261 @@ class EntryScreen1 extends StatefulWidget {
 }
 
 class _EntryScreen1State extends State<EntryScreen1> {
-  bool _isChecking = false;
-  bool _isVerified = false;
+  bool _verifying = false;
+  bool _verified = false;
+  bool _turnstileUnavailable = false;
+  String? _errorMsg;
 
-  void _showCaptchaVerification() {
+  bool get _useTurnstile =>
+      kIsWeb && AppConfig.turnstileSiteKey.isNotEmpty && !_turnstileUnavailable;
+
+  Future<void> _handleTurnstileToken(String token) async {
+    if (_verifying || _verified) return;
     setState(() {
-      _isChecking = true;
+      _verifying = true;
+      _errorMsg = null;
     });
+    try {
+      await AuthService.verifyWithTurnstile(token);
+      _onVerificationSuccess();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _verifying = false;
+        _errorMsg = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
+  }
 
-    // Show interactive captcha selection dialog
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (BuildContext context) {
-        return const CaptchaDialog();
-      },
-    ).then((verified) async {
-      if (verified == true) {
-        // Save verified time to SharedPreferences
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString('recaptcha_solved_at', DateTime.now().toIso8601String());
+  Future<void> _runProofOfWorkVerification() async {
+    if (_verifying || _verified) return;
+    setState(() {
+      _verifying = true;
+      _errorMsg = null;
+    });
+    try {
+      await AuthService.verifyWithProofOfWork();
+      _onVerificationSuccess();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _verifying = false;
+        _errorMsg = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
+  }
 
-        setState(() {
-          _isChecking = false;
-          _isVerified = true;
-        });
-
-        // Small delay then go to Entry Screen 2
-        Timer(const Duration(milliseconds: 1000), () {
-          if (!mounted) return;
-          Navigator.pushReplacement(
-            context,
-            MaterialPageRoute(builder: (context) => const EntryScreen2()),
-          );
-        });
-      } else {
-        setState(() {
-          _isChecking = false;
-          _isVerified = false;
-        });
-      }
+  void _onVerificationSuccess() {
+    if (!mounted) return;
+    setState(() {
+      _verifying = false;
+      _verified = true;
+      _errorMsg = null;
+    });
+    Timer(const Duration(milliseconds: 700), () {
+      if (!mounted) return;
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(builder: (context) => const EntryScreen2()),
+      );
     });
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 32.0, vertical: 24.0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const SizedBox(height: 30),
-              // App Logo
-              Center(
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(20),
-                  child: Image.asset(
-                    'assets/images/logo.png',
-                    width: 120,
-                    height: 120,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              const Center(
-                child: Text(
-                  'CHESS STREAM',
-                  style: TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 1.0,
-                  ),
-                ),
-              ),
-              const Spacer(),
-
-              // Genuine reCaptcha Window Box
-              Container(
-                padding: const EdgeInsets.all(20),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF9F9F9),
-                  borderRadius: BorderRadius.circular(3),
-                  border: Border.all(color: const Color(0xFFD3D3D3), width: 1.5),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withOpacity(0.05),
-                      blurRadius: 4,
-                      offset: const Offset(0, 2),
-                    ),
-                  ],
-                ),
-                child: Row(
-                  children: [
-                    // Checkbox / Spinner
-                    GestureDetector(
-                      onTap: (_isChecking || _isVerified) ? null : _showCaptchaVerification,
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 300),
-                        width: 28,
-                        height: 28,
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(2),
-                          border: Border.all(
-                            color: _isVerified ? Colors.green : const Color(0xFFC1C1C1),
-                            width: 2,
-                          ),
-                        ),
-                        child: _isChecking
-                            ? const Padding(
-                                padding: EdgeInsets.all(4.0),
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  valueColor: AlwaysStoppedAnimation<Color>(Colors.blue),
-                                ),
-                              )
-                            : _isVerified
-                                ? const Icon(Icons.check, color: Colors.green, size: 22)
-                                : null,
-                      ),
-                    ),
-                    const SizedBox(width: 16),
-                    const Expanded(
-                      child: Text(
-                        "I'm not a robot",
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w400,
-                          color: Colors.black87,
-                        ),
-                      ),
-                    ),
-                    // Recaptcha Logo / Info
-                    Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Image.network(
-                          'https://www.gstatic.com/recaptcha/api2/logo_48.png',
-                          width: 32,
-                          height: 32,
-                          errorBuilder: (context, error, stackTrace) => const Icon(
-                            Icons.security,
-                            color: Colors.blue,
-                            size: 30,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        const Text(
-                          'reCAPTCHA',
-                          style: TextStyle(fontSize: 8, color: Color(0xFF555555), fontWeight: FontWeight.bold),
-                        ),
-                        const Text(
-                          'Privacy - Terms',
-                          style: TextStyle(fontSize: 7, color: Color(0xFF555555)),
-                        ),
-                      ],
-                    )
-                  ],
-                ),
-              ),
-
-              const Spacer(),
-            ],
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFF0F172A), Color(0xFF020617)],
           ),
         ),
-      ),
-    );
-  }
-}
-
-// -----------------------------------------------------------------------------
-// Interactive Captcha Dialog Widget
-// -----------------------------------------------------------------------------
-class CaptchaDialog extends StatefulWidget {
-  const CaptchaDialog({super.key});
-
-  @override
-  State<CaptchaDialog> createState() => _CaptchaDialogState();
-}
-
-class _CaptchaDialogState extends State<CaptchaDialog> {
-  final List<bool> _selected = List.generate(9, (_) => false);
-  final List<IconData> _icons = [
-    Icons.star, // 0 - star
-    Icons.directions_car, // 1 - car
-    Icons.traffic, // 2 - traffic light
-    Icons.emoji_events, // 3 - chess trophy
-    Icons.motorcycle, // 4 - bike
-    Icons.storefront, // 5 - shop
-    Icons.lightbulb, // 6 - bulb
-    Icons.extension, // 7 - puzzle piece
-    Icons.navigation, // 8 - compass arrow
-  ];
-
-  final List<String> _labels = [
-    "Star",
-    "Car",
-    "Traffic Light",
-    "Trophy",
-    "Motorcycle",
-    "Store",
-    "Bulb",
-    "Puzzle",
-    "Compass",
-  ];
-
-  final List<int> _solution = [0, 3, 7];
-
-  void _verify() {
-    bool correct = true;
-    for (int i = 0; i < 9; i++) {
-      if (_solution.contains(i)) {
-        if (!_selected[i]) correct = false;
-      } else {
-        if (_selected[i]) correct = false;
-      }
-    }
-
-    Navigator.pop(context, correct);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      backgroundColor: const Color(0xFF1E293B),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      contentPadding: const EdgeInsets.all(16),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Container(
-            color: Colors.blue.shade700,
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: const [
-                Text(
-                  'Select all matching squares',
-                  style: TextStyle(fontSize: 12, color: Colors.white70),
-                ),
-                SizedBox(height: 4),
-                Text(
-                  'CHESS / GAME items (Star, Trophy, Puzzle)',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 16),
-          // 3x3 Grid
-          SizedBox(
-            width: 270,
-            height: 270,
-            child: GridView.builder(
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 3,
-                crossAxisSpacing: 4,
-                mainAxisSpacing: 4,
-              ),
-              itemCount: 9,
-              itemBuilder: (context, index) {
-                final isSelected = _selected[index];
-                return GestureDetector(
-                  onTap: () {
-                    setState(() {
-                      _selected[index] = !isSelected;
-                    });
-                  },
-                  child: Stack(
-                    children: [
-                      Container(
-                        color: Colors.grey.shade800,
-                        alignment: Alignment.center,
-                        child: Icon(_icons[index], size: 36, color: Colors.white70),
+        child: SafeArea(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 28.0, vertical: 24.0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const SizedBox(height: 24),
+                    Center(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(20),
+                        child: Image.asset(
+                          'assets/images/logo.png',
+                          width: 112,
+                          height: 112,
+                        ),
                       ),
-                      if (isSelected)
-                        Container(
-                          decoration: BoxDecoration(
-                            color: Colors.blue.withOpacity(0.4),
-                            border: Border.all(color: Colors.blue.shade300, width: 3),
+                    ),
+                    const SizedBox(height: 14),
+                    const Center(
+                      child: Text(
+                        'CHESS STREAM ARENA',
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 1.5,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                    const Spacer(),
+
+                    Container(
+                      padding: const EdgeInsets.all(22),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1E293B),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                          color: _verified
+                              ? Colors.greenAccent
+                              : const Color(0xFF334155),
+                          width: 1.5,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                _verified ? Icons.verified_user : Icons.shield_outlined,
+                                color: _verified
+                                    ? Colors.greenAccent
+                                    : const Color(0xFF06B6D4),
+                                size: 22,
+                              ),
+                              const SizedBox(width: 10),
+                              const Expanded(
+                                child: Text(
+                                  'Quick Security Check',
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        ),
-                      if (isSelected)
-                        const Positioned(
-                          top: 4,
-                          left: 4,
-                          child: Icon(Icons.check_circle, color: Colors.blue, size: 20),
-                        ),
-                      Positioned(
-                        bottom: 2,
-                        right: 2,
-                        child: Text(
-                          _labels[index],
-                          style: const TextStyle(fontSize: 8, color: Colors.white30),
-                        ),
+                          const SizedBox(height: 8),
+                          Text(
+                            _useTurnstile
+                                ? 'Complete the Cloudflare check below to start a verified 24-hour play session.'
+                                : 'Tap below to run a fast cryptographic anti-bot check and start your 24-hour play session.',
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: Color(0xFF94A3B8),
+                              height: 1.4,
+                            ),
+                          ),
+                          const SizedBox(height: 18),
+
+                          if (_verified)
+                            Container(
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                              decoration: BoxDecoration(
+                                color: Colors.green.withValues(alpha: 0.15),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(color: Colors.greenAccent),
+                              ),
+                              child: const Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(Icons.check_circle, color: Colors.greenAccent, size: 20),
+                                  SizedBox(width: 8),
+                                  Text(
+                                    'Verified! Entering arena...',
+                                    style: TextStyle(
+                                      color: Colors.greenAccent,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            )
+                          else if (_useTurnstile) ...[
+                            TurnstileWidget(
+                              siteKey: AppConfig.turnstileSiteKey,
+                              onVerified: _handleTurnstileToken,
+                              onError: (_) {
+                                if (!mounted) return;
+                                setState(() {
+                                  _turnstileUnavailable = true;
+                                });
+                              },
+                            ),
+                            if (_verifying)
+                              const Padding(
+                                padding: EdgeInsets.only(top: 12),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: Color(0xFF06B6D4),
+                                      ),
+                                    ),
+                                    SizedBox(width: 10),
+                                    Text(
+                                      'Issuing secure session...',
+                                      style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ] else
+                            ElevatedButton.icon(
+                              onPressed: _verifying ? null : _runProofOfWorkVerification,
+                              icon: _verifying
+                                  ? const SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: Colors.white,
+                                      ),
+                                    )
+                                  : const Icon(Icons.verified_user_outlined, size: 20),
+                              label: Text(
+                                _verifying ? 'Verifying device...' : 'Verify & Enter Arena',
+                                style: const TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+
+                          if (_errorMsg != null) ...[
+                            const SizedBox(height: 12),
+                            Text(
+                              _errorMsg!,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: Colors.redAccent,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
-                    ],
-                  ),
-                );
-              },
+                    ),
+
+                    const Spacer(),
+                  ],
+                ),
+              ),
             ),
           ),
-          const SizedBox(height: 16),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton(
-                onPressed: () => Navigator.pop(context, false),
-                child: const Text('CANCEL', style: TextStyle(color: Colors.white70)),
-              ),
-              const SizedBox(width: 8),
-              ElevatedButton(
-                onPressed: _verify,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.blue.shade700,
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-                ),
-                child: const Text('VERIFY', style: TextStyle(color: Colors.white)),
-              ),
-            ],
-          )
-        ],
+        ),
       ),
     );
   }

@@ -1,0 +1,27 @@
+# Append this site block to /etc/caddy/Caddyfile on your GCP Always Free VM
+# Reuses your existing Cloudflare 15-year wildcard Origin Certificate (*.yourdomain.com).
+# Set CHESS_API_DOMAIN in /etc/systemd/system/caddy.service.d/override.conf:
+#   Environment=CHESS_API_DOMAIN=chess-api.yourdomain.com
+
+{$CHESS_API_DOMAIN} {
+	tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key
+
+	# Matchmaking & auth JSON payloads are tiny (<1 KB); reject oversized requests at edge
+	# WebSocket upgrades on /ws/signal are forwarded natively by reverse_proxy.
+	request_body {
+		max_size 16KB
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	reverse_proxy 127.0.0.1:8081 {
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+		header_up X-Real-IP {header.CF-Connecting-IP}
+	}
+}

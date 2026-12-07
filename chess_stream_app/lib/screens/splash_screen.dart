@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import '../services/auth_service.dart';
 import 'entry_screen_1.dart';
 import 'home_screen.dart';
 
@@ -46,29 +46,15 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
   }
 
   Future<void> _checkNavigation() async {
-    final prefs = await SharedPreferences.getInstance();
-    final solvedTimeStr = prefs.getString('recaptcha_solved_at');
-
-    bool bypassCaptcha = false;
-    if (solvedTimeStr != null) {
-      final solvedTime = DateTime.parse(solvedTimeStr);
-      final difference = DateTime.now().difference(solvedTime);
-      // If solved within a week (7 days)
-      if (difference.inDays < 7) {
-        bypassCaptcha = true;
-      }
-    }
-
+    final hasSession = await AuthService.hasValidSession();
     if (!mounted) return;
 
-    if (bypassCaptcha) {
-      // Directly go to Home
+    if (hasSession) {
       Navigator.pushReplacement(
         context,
         MaterialPageRoute(builder: (context) => const HomeScreen()),
       );
     } else {
-      // Must solve Captcha: Go to Entry Screen 1
       Navigator.pushReplacement(
         context,
         MaterialPageRoute(builder: (context) => const EntryScreen1()),

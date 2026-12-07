@@ -2,31 +2,31 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 /// Centralized application configuration.
-/// Ensures clean separation of backend endpoints and WebRTC media URLs.
+/// Ensures clean separation of backend endpoints, anti-bot keys, and WebRTC URLs.
 class AppConfig {
   /// Base URL of the Go backend coordinator.
-  /// Can be configured at run time using:
-  /// `flutter run --dart-define=BACKEND_URL=http://<YOUR_IP>:8080`
+  /// Pass at build/run time using:
+  /// `flutter build web --release --dart-define=BACKEND_URL=https://chess-api.feignbird.live --dart-define=TURNSTILE_SITE_KEY=<key>`
   static const String _envBackendUrl = String.fromEnvironment('BACKEND_URL');
 
-  /// Returns the appropriate backend URL based on platform and environment.
+  /// Optional Cloudflare Turnstile Site Key (used on Web for 1-click anti-bot verification).
+  /// When empty (or on mobile), the client seamlessly falls back to server-verified SHA-256 PoW.
+  static const String turnstileSiteKey = String.fromEnvironment('TURNSTILE_SITE_KEY');
+
+  /// Returns the normalized backend base URL (no trailing slash).
   static String get backendUrl {
-    // 1. If explicit environment variable passed at runtime, prioritize it
     if (_envBackendUrl.isNotEmpty) {
-      return _envBackendUrl;
+      return _envBackendUrl.replaceAll(RegExp(r'/+$'), '');
     }
 
-    // 2. Web client defaults to localhost
     if (kIsWeb) {
       return 'http://localhost:8080';
     }
 
-    // 3. Android emulator automatically aliases host machine loopback to 10.0.2.2
     if (Platform.isAndroid) {
       return 'http://10.0.2.2:8080';
     }
 
-    // 4. iOS Simulator, macOS, Linux, Windows default to localhost
     return 'http://localhost:8080';
   }
 

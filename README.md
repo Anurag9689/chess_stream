@@ -28,36 +28,40 @@
 
 ## 🏛️ Architecture Overview
 
-The system combines a lightweight, stateless **Go Backend** coordinator for authentication and room management, a **LiveKit WebRTC SFU** for media routing and peer synchronization, and a cross-platform **Flutter App**.
+The system combines a hardened, lightweight **Go Coordinator & Signaling Backend** with a **Hybrid Direct P2P WebRTC -> Automatic LiveKit Cloud Fallback** transport and a cross-platform **Flutter App** (Web + Android).
+
+- **Direct P2P WebRTC First:** Players exchange SDP/ICE signals over an authenticated WebSocket (`/ws/signal`) and connect directly peer-to-peer using free STUN servers — consuming **zero** LiveKit Cloud minutes and **zero** backend media bandwidth.
+- **Automatic LiveKit Cloud Fallback:** If either player is behind a strict NAT/corporate firewall and P2P cannot connect within 8 seconds (or ICE fails), both players automatically coordinate a synchronized switch to **LiveKit Cloud SFU/TURN** via `POST /api/session/fallback`.
+- **3-Layer Backend Security:** Anti-bot verification (Cloudflare Turnstile on Web + SHA-256 Proof-of-Work on Android/fallback) -> 24h signed HMAC guest JWT, per-IP rate limits, `MAX_ACTIVE_ROOMS` cap, room TTL eviction, strict CORS, and isolated `systemd` deployment. See [DEPLOY.md](DEPLOY.md) for the full `$0/month` production deployment guide.
 
 ```mermaid
 graph TD
     subgraph Clients
-        Host["Host Player (Flutter App)"]
-        Joiner["Opponent / Stranger (Flutter App)"]
+        Host["Host Player (Flutter Web / Android)"]
+        Joiner["Opponent / Stranger (Flutter Web / Android)"]
     end
 
-    subgraph "Go Coordinator (Port 8080)"
-        API["REST API (/api/session)"]
-        Matchmaker["Matchmaker & Token Issuer"]
+    subgraph "Hardened Go Coordinator (Port 8081)"
+        Auth["Anti-Bot Auth (Turnstile / SHA-256 PoW)"]
+        API["REST API (/api/session/*)"]
+        Signal["WebSocket Signaling (/ws/signal)"]
     end
 
-    subgraph "WebRTC SFU"
-        LiveKit["LiveKit Server / Cloud (Port 7880 / 443)"]
-        DataChannel["Lossless WebRTC Data Channel"]
-        MediaRouter["Dynacast Video/Audio Router"]
+    subgraph "Hybrid WebRTC Transport"
+        P2P["1. Direct P2P WebRTC (Free STUN)"]
+        LiveKit["2. Auto Fallback: LiveKit Cloud SFU/TURN"]
     end
 
-    Host -->|1. Create Room| API
-    Joiner -->|2. Find Random Match| API
-    API --> Matchmaker
-    Matchmaker -->|3. Signed JWT Credentials| Host
-    Matchmaker -->|3. Signed JWT Credentials| Joiner
+    Host -->|1. Verify & Create Room| Auth
+    Auth --> API
+    Joiner -->|2. Verify & Find/Join Match| API
+    Host <-->|3. SDP & ICE Signaling| Signal
+    Joiner <-->|3. SDP & ICE Signaling| Signal
 
-    Host <-->|4. Audio/Video Streams| MediaRouter
-    Joiner <-->|4. Audio/Video Streams| MediaRouter
-    Host <-->|5. Chess Moves & Chat| DataChannel
-    Joiner <-->|5. Chess Moves & Chat| DataChannel
+    Host <-->|4a. Primary: Video, Audio, Moves & Chat| P2P
+    Joiner <-->|4a. Primary: Video, Audio, Moves & Chat| P2P
+    Host -.->|4b. Strict NAT Fallback via /api/session/fallback| LiveKit
+    Joiner -.->|4b. Strict NAT Fallback via /api/session/fallback| LiveKit
 ```
 
 ---
@@ -238,12 +242,17 @@ Chess moves, chat, and game control events are broadcast via LiveKit's **lossles
 
 ## 📡 Backend API Reference
 
-| Endpoint | Method | Description |
-| :--- | :--- | :--- |
-| `/api/session/create` | `POST` | Creates a new match room, assigns random player color, and issues Host LiveKit JWT. |
-| `/api/session/find_random` | `POST` / `GET` | Finds an available waiting room, locks it (`IsOccupied = true`), and issues Joiner JWT. |
-| `/api/session/join` | `POST` | Joins a specific private room code (`{"room_id": "room_123456"}`). |
-| `/health` | `GET` | Service liveness healthcheck (`HTTP 200 OK`). |
+| Endpoint | Method | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `/health` | `GET` | Public | Service liveness healthcheck (`p2p_primary`, `livekit_fallback`, `turnstile_enabled`, `active_rooms`). |
+| `/api/auth/challenge` | `GET` | Public | Issues a single-use signed SHA-256 Proof-of-Work challenge + reports Turnstile availability. |
+| `/api/auth/verify` | `POST` | Public | Verifies a Cloudflare Turnstile token or solved PoW challenge and returns a 24h signed guest JWT. |
+| `/api/session/create` | `POST` | Bearer JWT | Creates a new unguessable match room (`cs-xxxxxxxxxx`) with atomic state & TTL eviction. |
+| `/api/session/find_random` | `POST` | Bearer JWT | Atomically matches a waiting public room (`IsOccupied = true`) and assigns opponent color. |
+| `/api/session/join` | `POST` | Bearer JWT | Joins a specific private room code (`{"room_id": "cs-xxxxxxxxxx"}`). |
+| `/api/session/leave` | `POST` | Bearer JWT | Removes an unoccupied waiting room if the host leaves early. |
+| `/api/session/fallback` | `POST` | Bearer JWT | Mints an on-demand least-privilege LiveKit Cloud JWT ONLY when direct P2P WebRTC cannot punch through NAT. |
+| `/ws/signal` | `GET` (WS) | Query JWT | Authenticated WebSocket relay for WebRTC SDP/ICE signaling and synchronized LiveKit fallback notices. |
 
 ---
 
