@@ -552,6 +552,8 @@ func (s *Server) verifyTurnstileToken(ctx context.Context, token, remoteIP strin
 
 	var body struct {
 		Success    bool     `json:"success"`
+		Hostname   string   `json:"hostname"`
+		Action     string   `json:"action"`
 		ErrorCodes []string `json:"error-codes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&body); err != nil {
@@ -559,6 +561,15 @@ func (s *Server) verifyTurnstileToken(ctx context.Context, token, remoteIP strin
 	}
 	if !body.Success {
 		return fmt.Errorf("turnstile rejected: %v", body.ErrorCodes)
+	}
+	if body.Action != "guest_session" {
+		return fmt.Errorf("turnstile unexpected action: %q", body.Action)
+	}
+	if !s.corsWildcard {
+		host := strings.ToLower(strings.TrimSpace(body.Hostname))
+		if host == "" || (!s.isOriginAllowed("https://"+host) && !s.isOriginAllowed("http://"+host)) {
+			return fmt.Errorf("turnstile unexpected hostname: %q", body.Hostname)
+		}
 	}
 	return nil
 }

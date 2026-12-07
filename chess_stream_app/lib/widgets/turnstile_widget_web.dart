@@ -29,6 +29,7 @@ class _TurnstileWidgetState extends State<TurnstileWidget> {
   Timer? _pollTimer;
   int _attempts = 0;
   bool _rendered = false;
+  JSAny? _widgetId;
 
   @override
   void initState() {
@@ -64,13 +65,33 @@ class _TurnstileWidgetState extends State<TurnstileWidget> {
       _rendered = true;
       _pollTimer?.cancel();
       try {
+        final ts = turnstileObj as JSObject;
         final opts = JSObject();
         opts.setProperty('sitekey'.toJS, widget.siteKey.toJS);
         opts.setProperty('theme'.toJS, 'dark'.toJS);
+        opts.setProperty('action'.toJS, 'guest_session'.toJS);
         opts.setProperty(
           'callback'.toJS,
           ((JSString token) {
             if (mounted) widget.onVerified(token.toDart);
+          }).toJS,
+        );
+        opts.setProperty(
+          'expired-callback'.toJS,
+          (() {
+            if (mounted && _widgetId != null) {
+              try {
+                ts.callMethod('reset'.toJS, _widgetId);
+              } catch (_) {}
+            }
+          }).toJS,
+        );
+        opts.setProperty(
+          'timeout-callback'.toJS,
+          (() {
+            if (mounted) {
+              widget.onError?.call('Turnstile verification timed out.');
+            }
           }).toJS,
         );
         opts.setProperty(
@@ -81,7 +102,7 @@ class _TurnstileWidgetState extends State<TurnstileWidget> {
             }
           }).toJS,
         );
-        (turnstileObj as JSObject).callMethod('render'.toJS, _container, opts);
+        _widgetId = ts.callMethod('render'.toJS, _container, opts);
       } catch (e) {
         widget.onError?.call('Failed to initialize Turnstile: $e');
       }
@@ -97,6 +118,15 @@ class _TurnstileWidgetState extends State<TurnstileWidget> {
   @override
   void dispose() {
     _pollTimer?.cancel();
+    if (_widgetId != null) {
+      try {
+        final turnstileObj = web.window.getProperty('turnstile'.toJS);
+        if (turnstileObj != null && !turnstileObj.isUndefinedOrNull) {
+          (turnstileObj as JSObject).callMethod('remove'.toJS, _widgetId);
+        }
+      } catch (_) {}
+      _widgetId = null;
+    }
     super.dispose();
   }
 

@@ -17,6 +17,7 @@ class _EntryScreen1State extends State<EntryScreen1> {
   bool _verifying = false;
   bool _verified = false;
   bool _turnstileUnavailable = false;
+  int _turnstileAttempt = 0;
   String? _errorMsg;
 
   bool get _useTurnstile =>
@@ -35,6 +36,7 @@ class _EntryScreen1State extends State<EntryScreen1> {
       if (!mounted) return;
       setState(() {
         _verifying = false;
+        _turnstileAttempt++;
         _errorMsg = e.toString().replaceFirst('Exception: ', '');
       });
     }
@@ -53,6 +55,7 @@ class _EntryScreen1State extends State<EntryScreen1> {
       if (!mounted) return;
       setState(() {
         _verifying = false;
+        _turnstileAttempt++;
         _errorMsg = e.toString().replaceFirst('Exception: ', '');
       });
     }
@@ -194,6 +197,7 @@ class _EntryScreen1State extends State<EntryScreen1> {
                             )
                           else if (_useTurnstile) ...[
                             TurnstileWidget(
+                              key: ValueKey(_turnstileAttempt),
                               siteKey: AppConfig.turnstileSiteKey,
                               onVerified: _handleTurnstileToken,
                               onError: (_) {

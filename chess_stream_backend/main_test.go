@@ -167,19 +167,45 @@ func TestUnauthenticatedRejectedAndPoWFlow(t *testing.T) {
 func TestTurnstileVerification(t *testing.T) {
 	mockTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
-		ok := r.FormValue("response") == "valid-cf-token" && r.FormValue("secret") == "ts-secret-key"
-		_ = json.NewEncoder(w).Encode(map[string]any{"success": ok})
+		if r.FormValue("secret") != "ts-secret-key" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error-codes": []string{"invalid-input-secret"}})
+			return
+		}
+		switch r.FormValue("response") {
+		case "valid-cf-token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":  true,
+				"hostname": "chess.feignbird.live",
+				"action":   "guest_session",
+			})
+		case "wrong-host-token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":  true,
+				"hostname": "evil.example.com",
+				"action":   "guest_session",
+			})
+		case "wrong-action-token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":  true,
+				"hostname": "chess.feignbird.live",
+				"action":   "other_form",
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error-codes": []string{"invalid-input-response"}})
+		}
 	}))
 	defer mockTS.Close()
 
 	srv := NewServer(newTestConfig(mockTS.URL))
 	h := srv.Router()
 
-	badRec := doReq(t, h, http.MethodPost, "/api/auth/verify", "", "https://chess.feignbird.live", "9.9.9.9", map[string]string{
-		"turnstile_token": "spoof-token",
-	})
-	if badRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for bad turnstile token, got %d", badRec.Code)
+	for _, tok := range []string{"spoof-token", "wrong-host-token", "wrong-action-token"} {
+		badRec := doReq(t, h, http.MethodPost, "/api/auth/verify", "", "https://chess.feignbird.live", "9.9.9.9", map[string]string{
+			"turnstile_token": tok,
+		})
+		if badRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for %s, got %d", tok, badRec.Code)
+		}
 	}
 
 	goodRec := doReq(t, h, http.MethodPost, "/api/auth/verify", "", "https://chess.feignbird.live", "9.9.9.9", map[string]string{
