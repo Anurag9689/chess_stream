@@ -1,0 +1,7 @@
+name = "chess-stream-arena-worker"
+compatibility_date = "2026-12-01"
+keep_vars = true
+
+[assets]
+directory = "./build/web"
+not_found_handling = "single-page-application"
