@@ -37,6 +37,7 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
+      - run: flutter test
       - name: Build Flutter Web Release
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL || 'https://chess-api.feignbird.live' }}

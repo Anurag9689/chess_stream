@@ -1,0 +1,155 @@
+import 'package:chessground/chessground.dart' as cg;
+import 'package:dartchess/dartchess.dart' as dc;
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:chess_stream_app/screens/session_screen.dart';
+import 'package:chess_stream_app/services/chess_game_engine.dart';
+import 'package:chess_stream_app/services/match_transport.dart';
+
+void main() {
+  group('ChessGameEngine (Lichess dartchess)', () {
+    test('plays legal moves, tracks SAN/UCI history, captures, and material diff', () {
+      final engine = ChessGameEngine();
+      expect(engine.ply, 0);
+      expect(engine.turn, dc.Side.white);
+
+      final m1 = engine.playUci('e2e4');
+      expect(m1, isNotNull);
+      expect(m1!.san, 'e4');
+      expect(engine.turn, dc.Side.black);
+
+      // White cannot move again out of turn
+      expect(engine.playUci('d2d4'), isNull);
+
+      expect(engine.playUci('d7d5')!.san, 'd5');
+      expect(engine.playUci('e4d5')!.san, 'exd5');
+
+      expect(engine.capturedPiecesBy(dc.Side.white), [dc.Role.pawn]);
+      expect(engine.materialAdvantage(dc.Side.white), 1);
+      expect(engine.materialAdvantage(dc.Side.black), 0);
+
+      // Ply scrubbing returns historical positions without mutating live game
+      expect(engine.positionAtPly(0).fen, dc.Chess.initial.fen);
+      expect(engine.positionAtPly(1).turn, dc.Side.black);
+      expect(engine.ply, 3);
+    });
+
+    test('handles pawn promotion, checkmate, and UCI history self-healing', () {
+      final engine = ChessGameEngine();
+      expect(engine.loadFromSanString('1. f3 e5 2. g4 Qh4#'), isTrue);
+      expect(engine.isGameOver, isTrue);
+      expect(engine.gameOverMessage, contains('Checkmate'));
+      expect(engine.gameOverMessage, contains('Black wins'));
+
+      final peer = ChessGameEngine();
+      expect(
+        peer.loadFromUciHistory(engine.uciHistory, fallbackFen: engine.fen),
+        isTrue,
+      );
+      expect(peer.fen, engine.fen);
+      expect(peer.ply, 4);
+    });
+
+    test('dual-32-bit bitboards match exact chess perft counts (initial & Kiwipete)', () {
+      // Standard initial position perft(3) == 8902, perft(4) == 197281
+      expect(dc.perft(dc.Chess.initial, 3), 8902);
+      expect(dc.perft(dc.Chess.initial, 4), 197281);
+
+      // Kiwipete stress position (castling, en passant, promotions, pins across bit 31/32)
+      final kiwipete = dc.Chess.fromSetup(
+        dc.Setup.parseFen(
+          'r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1',
+        ),
+      );
+      expect(dc.perft(kiwipete, 1), 48);
+      expect(dc.perft(kiwipete, 2), 2039);
+      expect(dc.perft(kiwipete, 3), 97862);
+    });
+
+    test('exports standard PGN with headers and SAN moves', () {
+      final engine = ChessGameEngine();
+      engine.playUci('e2e4');
+      engine.playUci('e7e5');
+      final pgn = engine.exportPgn(
+        whiteName: 'You',
+        blackName: 'Opponent',
+        minutes: 10,
+        incrementSeconds: 5,
+      );
+      expect(pgn, contains('[TimeControl "600+5"]'));
+      expect(pgn, contains('1. e4 e5'));
+    });
+  });
+
+  group('SessionScreen Lichess Chessboard Strict Side Lock', () {
+    testWidgets('locks board to PlayerSide.none while waiting for opponent', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: SessionScreen(
+            isHost: true,
+            roomId: 'cs-testroom01',
+            playerColor: 'white',
+            previewConfig: SessionPreviewConfig(
+              mode: TransportMode.waitingForPeer,
+              opponentConnected: false,
+            ),
+          ),
+        ),
+      );
+      final board = tester.widget<cg.Chessboard>(find.byType(cg.Chessboard));
+      expect(board.controller.game.playerSide, cg.PlayerSide.none);
+      expect(board.controller.game.validMoves, isEmpty);
+    });
+
+    testWidgets('locks White player strictly to PlayerSide.white (never both)', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: SessionScreen(
+            isHost: true,
+            roomId: 'cs-testroom02',
+            playerColor: 'white',
+            previewConfig: SessionPreviewConfig(
+              mode: TransportMode.p2pDirect,
+              opponentConnected: true,
+              initialPgn: '1. e4',
+            ),
+          ),
+        ),
+      );
+      final board = tester.widget<cg.Chessboard>(find.byType(cg.Chessboard));
+      // It is Black's turn, but this window belongs strictly to White!
+      expect(board.controller.game.sideToMove, dc.Side.black);
+      expect(board.controller.game.playerSide, cg.PlayerSide.white);
+      expect(find.text("Opponent's turn (Black)"), findsOneWidget);
+    });
+
+    testWidgets('renders 3-column wide landscape arena cleanly without overflow', (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: SessionScreen(
+            isHost: true,
+            roomId: 'cs-testroom03',
+            playerColor: 'white',
+            previewConfig: SessionPreviewConfig(
+              mode: TransportMode.p2pDirect,
+              opponentConnected: true,
+              initialPgn: '1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5',
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.text('Move History'), findsOneWidget);
+      expect(find.text('Lobby Chat'), findsOneWidget);
+      expect(find.byType(cg.Chessboard), findsOneWidget);
+    });
+  });
+}

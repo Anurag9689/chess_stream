@@ -111,16 +111,26 @@ class MatchTransport {
   Widget? buildLocalVideoView() {
     if (!hasLocalVideo) return null;
     if (mode == TransportMode.livekitCloud && _lkLocalVideoTrack != null) {
-      return lk.VideoTrackRenderer(
-        _lkLocalVideoTrack!,
-        fit: lk.VideoViewFit.cover,
+      return SizedBox.expand(
+        child: ColoredBox(
+          color: Colors.black,
+          child: lk.VideoTrackRenderer(
+            _lkLocalVideoTrack!,
+            fit: lk.VideoViewFit.contain,
+          ),
+        ),
       );
     }
     if (_renderersInitialized && _localRenderer.srcObject != null) {
-      return rtc.RTCVideoView(
-        _localRenderer,
-        mirror: true,
-        objectFit: rtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+      return SizedBox.expand(
+        child: ColoredBox(
+          color: Colors.black,
+          child: rtc.RTCVideoView(
+            _localRenderer,
+            mirror: true,
+            objectFit: rtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+          ),
+        ),
       );
     }
     return null;
@@ -129,15 +139,25 @@ class MatchTransport {
   Widget? buildRemoteVideoView() {
     if (!hasRemoteVideo) return null;
     if (mode == TransportMode.livekitCloud && _lkRemoteVideoTrack != null) {
-      return lk.VideoTrackRenderer(
-        _lkRemoteVideoTrack!,
-        fit: lk.VideoViewFit.cover,
+      return SizedBox.expand(
+        child: ColoredBox(
+          color: Colors.black,
+          child: lk.VideoTrackRenderer(
+            _lkRemoteVideoTrack!,
+            fit: lk.VideoViewFit.contain,
+          ),
+        ),
       );
     }
     if (_renderersInitialized && _remoteRenderer.srcObject != null) {
-      return rtc.RTCVideoView(
-        _remoteRenderer,
-        objectFit: rtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+      return SizedBox.expand(
+        child: ColoredBox(
+          color: Colors.black,
+          child: rtc.RTCVideoView(
+            _remoteRenderer,
+            objectFit: rtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+          ),
+        ),
       );
     }
     return null;

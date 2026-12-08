@@ -261,124 +261,257 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
         child: SafeArea(
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 520),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 16.0),
-            child: _isSearching
-                ? Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: const [
-                        CircularProgressIndicator(
-                          valueColor: AlwaysStoppedAnimation<Color>(Color(0xFF7C3AED)),
-                        ),
-                        SizedBox(height: 24),
-                        Text(
-                          'Searching/Connecting to session...',
-                          style: TextStyle(
-                            fontSize: 16,
-                            color: Color(0xFF94A3B8),
-                            letterSpacing: 0.5,
-                          ),
-                        ),
-                      ],
-                    ),
-                  )
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final bool isWide =
+                  constraints.maxWidth >= 880 && constraints.maxWidth > constraints.maxHeight;
+
+              if (_isSearching) {
+                return const Center(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      const SizedBox(height: 20),
-                      // Top Row: Logo & Text
-                      Row(
+                      CircularProgressIndicator(
+                        valueColor: AlwaysStoppedAnimation<Color>(Color(0xFF7C3AED)),
+                      ),
+                      SizedBox(height: 24),
+                      Text(
+                        'Searching/Connecting to session...',
+                        style: TextStyle(
+                          fontSize: 16,
+                          color: Color(0xFF94A3B8),
+                          letterSpacing: 0.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }
+
+              final actionButtons = Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  OutlinedButton(
+                    onPressed: _findRandomSession,
+                    style: OutlinedButton.styleFrom(
+                      side: const BorderSide(color: Color(0xFF334155), width: 2),
+                      padding: const EdgeInsets.symmetric(vertical: 22),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                    ),
+                    child: const Text(
+                      'find session',
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  ElevatedButton(
+                    onPressed: _createSession,
+                    style: ElevatedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 22),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                    ),
+                    child: const Text(
+                      'create session',
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  TextButton.icon(
+                    onPressed: _showJoinDialog,
+                    icon: const Icon(Icons.key_rounded, size: 18, color: Color(0xFF06B6D4)),
+                    label: const Text(
+                      'Join with Private Room Code',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF06B6D4),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+
+              if (isWide) {
+                return Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 1060),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 40, vertical: 24),
+                      child: Row(
                         children: [
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: Image.asset(
-                              'assets/images/logo.png',
-                              width: 48,
-                              height: 48,
+                          Expanded(
+                            flex: 6,
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(14),
+                                      child: Image.asset(
+                                        'assets/images/logo.png',
+                                        width: 68,
+                                        height: 68,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 18),
+                                    const Flexible(
+                                      child: Text(
+                                        'Chess Stream Arena',
+                                        style: TextStyle(
+                                          fontSize: 32,
+                                          fontWeight: FontWeight.w900,
+                                          letterSpacing: 0.6,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 18),
+                                const Text(
+                                  'Play face-to-face live video chess with instant random matchmaking or private friend rooms — powered by Lichess Chessground & Direct P2P WebRTC.',
+                                  style: TextStyle(
+                                    fontSize: 15,
+                                    height: 1.55,
+                                    color: Color(0xFF94A3B8),
+                                  ),
+                                ),
+                                const SizedBox(height: 24),
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 10,
+                                  children: [
+                                    _buildFeatureBadge(Icons.bolt, 'Direct P2P + Auto LiveKit Relay'),
+                                    _buildFeatureBadge(Icons.grid_on, 'Lichess Board, Premoves & Themes'),
+                                    _buildFeatureBadge(Icons.verified_user, 'Zero Signup · 24h Session'),
+                                  ],
+                                ),
+                              ],
                             ),
                           ),
-                          const SizedBox(width: 16),
-                          const Text(
-                            'chess stream',
-                            style: TextStyle(
-                              fontSize: 24,
-                              fontWeight: FontWeight.w900,
-                              letterSpacing: 1.0,
-                              color: Colors.white,
+                          const SizedBox(width: 48),
+                          Expanded(
+                            flex: 5,
+                            child: Container(
+                              padding: const EdgeInsets.all(28),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF1E293B),
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(color: const Color(0xFF334155), width: 1.4),
+                              ),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  const Text(
+                                    'Start Playing',
+                                    style: TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  const Text(
+                                    'Choose random matchmaking, host custom clocks, or paste a friend\'s room code.',
+                                    style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                                  ),
+                                  const SizedBox(height: 22),
+                                  actionButtons,
+                                ],
+                              ),
                             ),
                           ),
                         ],
                       ),
-
-                      const Spacer(),
-
-                      // Find Session Button
-                      OutlinedButton(
-                        onPressed: _findRandomSession,
-                        style: OutlinedButton.styleFrom(
-                          side: const BorderSide(color: Color(0xFF334155), width: 2),
-                          padding: const EdgeInsets.symmetric(vertical: 24),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                        ),
-                        child: const Text(
-                          'find session',
-                          style: TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ),
-
-                      const SizedBox(height: 24),
-
-                      // Create Session Button
-                      ElevatedButton(
-                        onPressed: _createSession,
-                        style: ElevatedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 24),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                        ),
-                        child: const Text(
-                          'create session',
-                          style: TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ),
-
-                      const SizedBox(height: 16),
-
-                      TextButton.icon(
-                        onPressed: _showJoinDialog,
-                        icon: const Icon(Icons.key_rounded, size: 18, color: Color(0xFF06B6D4)),
-                        label: const Text(
-                          'Join with Private Room Code',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                            color: Color(0xFF06B6D4),
-                          ),
-                        ),
-                      ),
-
-                      const Spacer(),
-                    ],
+                    ),
                   ),
-              ),
-            ),
+                );
+              }
+
+              return Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 520),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 16.0),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const SizedBox(height: 20),
+                        Row(
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(8),
+                              child: Image.asset(
+                                'assets/images/logo.png',
+                                width: 48,
+                                height: 48,
+                              ),
+                            ),
+                            const SizedBox(width: 16),
+                            const Text(
+                              'chess stream',
+                              style: TextStyle(
+                                fontSize: 24,
+                                fontWeight: FontWeight.w900,
+                                letterSpacing: 1.0,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const Spacer(),
+                        actionButtons,
+                        const Spacer(),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildFeatureBadge(IconData icon, String text) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1E293B),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: const Color(0xFF334155)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 15, color: const Color(0xFF06B6D4)),
+          const SizedBox(width: 6),
+          Text(
+            text,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: Colors.white70,
+            ),
+          ),
+        ],
       ),
     );
   }

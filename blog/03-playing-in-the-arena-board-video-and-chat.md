@@ -21,9 +21,11 @@ Let's walk through the screen from top to bottom:
    - Displays **`Opponent (BLACK)`** (or `WHITE`), the copyable room code pill, and your opponent's live clock (`09:15`).
 3. **Turn & Status Indicator:**
    - Clearly shows **`Your turn (White)`** or **`Opponent's turn (Black)`** (and appends `· Check!` whenever a king is in check).
-4. **The Synchronized Chessboard:**
-   - **Strict Turn Enforcement:** You can only drag and move **your own color on your own turn**. When it's your opponent's turn, the board locks automatically so accidental touches can never corrupt the game.
-   - **Drift-Free Millisecond Clocks:** Every move syncs the exact remaining milliseconds, move number (`ply`), promotion choice, and FEN position to both players — even if a browser tab was briefly in the background. When a clock drops below `10` seconds, it switches to tenths (`00:09.4`) for intense blitz finishes!
+4. **The Lichess-Powered Chessboard (`chessground` + `dartchess`):**
+   - **Strict Turn & Side Enforcement:** Powered natively by Lichess's `PlayerSide.white` / `PlayerSide.black` locking — you can only move **your own pieces on your own turn**. You can never drag or play your opponent's pieces on your window.
+   - **Tap-to-Move, Drag-and-Drop & Premoves:** Tap a piece to see legal destination dots, slide pieces smoothly with animations, queue **premoves** during your opponent's turn, draw tactical arrows/circles, and see captured pieces + material balance (`+3`) beside the clocks!
+   - **Drift-Free Millisecond Clocks:** Every move syncs the exact remaining milliseconds, move number (`ply`), UCI move, promotion choice, and FEN position to both players — even if a browser tab was briefly in the background. When a clock drops below `10` seconds, it switches to tenths (`00:09.4`) for intense blitz finishes!
+   - **Full Uncropped Video Feeds:** Both Opponent Video and Local Feed use full-view `contain` framing so the entire camera picture is always visible regardless of panel size or window aspect ratio.
 5. **Action Bubble Buttons (Below the Board):**
    - **Red Flag (`Resign`):** Opens a confirmation popup to resign the match cleanly.
    - **Amber Handshake (`Draw`):** Sends a mutual draw offer to your opponent.
@@ -95,12 +97,22 @@ Your opponent immediately receives an interactive **Accept / Decline** prompt, a
 
 ---
 
-## 5. Playing on Desktop & Landscape Mode
+## 5. Playing on Desktop Web (3-Column Pro Studio Layout) & Lichess Themes
 
-Open [chess.feignbird.live](https://chess.feignbird.live) on a laptop, tablet, or rotate your phone horizontally, and the Arena automatically switches into **Landscape Layout**: the `Resign`, `Draw`, and `Flip` buttons shift cleanly to the right side of the chessboard so the board stays tall and spacious.
+Open [chess.feignbird.live](https://chess.feignbird.live) on a laptop or wide desktop monitor, and Chess Stream Arena automatically unlocks its **full-width 3-Column Studio Layout** — utilizing the entire viewport width:
+
+- **Left Column (Resizable):** Full uncropped **Opponent Video** (top) and **Local Video** (bottom).
+- **Center Column:** Maximum-height **Lichess Chessground Board** with coordinates, last-move highlights, captured pieces, clocks, and one-tap `Resign`, `Draw`, `Flip`, and `Rematch` actions.
+- **Right Column (Resizable):** Interactive 2-column **Move History** (click any move or use `|<` `<` `>` `>|` to review, plus 1-tap **Copy PGN** for Lichess analysis!) and live inline **Lobby Chat** with built-in text input.
 
 <p align="center">
-  <img src="./images/13-arena-desktop-landscape.png" alt="Chess Stream Arena Desktop Landscape Layout" width="760" />
+  <img src="./images/13-arena-desktop-landscape.png" alt="Chess Stream Arena Desktop 3-Column Studio Layout" width="840" />
+</p>
+
+Tap the **Palette icon (🎨)** anytime to switch between **10 classic Lichess Board Themes**, **10 Lichess Piece Sets** (`CBurnett`, `Merida`, `Alpha`, `California`, `Staunty`, `Pixel`, and more), toggle coordinates, or toggle premoves — all saved locally on your device!
+
+<p align="center">
+  <img src="./images/15-lichess-theme-picker.png" alt="Lichess Board and Piece Style Picker" width="760" />
 </p>
 
 ---

@@ -60,23 +60,23 @@ Every time code is pushed to `main` on GitHub:
 
 ---
 
-## 4. What's Coming Next: Upgrading the UI with Lichess Open Source (`lichess.org/source`)
+## 4. Lichess Open Source (`lichess.org/source`) — Live Now & Coming Next
 
-Because our backend stays tiny (~12 MB RAM on an Always Free VM), our next wave of upgrades focuses **100% on client-side features** using **[Lichess's official open-source Flutter & Dart libraries](https://lichess.org/source)** — meaning **zero extra server load**!
+Because our backend stays tiny (~12 MB RAM on an Always Free VM), all rich board features run **100% client-side** using **[Lichess's official open-source Flutter & Dart libraries](https://lichess.org/source)** — meaning **zero extra server load**!
 
-Here is our 6-phase client-side roadmap (full technical plan in [LICHESS_UI_PLAN.md](../LICHESS_UI_PLAN.md)):
+Here is what is **already live today** and what's next (full technical plan in [LICHESS_UI_PLAN.md](../LICHESS_UI_PLAN.md)):
 
-1. **Phase 1 — Official Lichess `chessground` + `dartchess` Board:**
-   - Smooth `CustomPainter` piece animations, **tap-to-move AND drag-and-drop**, legal move dots, last-move highlights, king-in-check glow, board coordinates (`a–h`, `1–8`), color-matched pawn promotion picker, and right-click/two-finger tactical arrows.
-2. **Phase 2 — Premoves, Captured Pieces & Move Strip:**
-   - Queue premoves during blitz time scrambles, track material advantage (`+3`), and scroll back through past moves without disrupting live play.
-3. **Phase 3 — Lichess Board Themes, SVG Piece Sets & Move Sounds:**
-   - Pick from classic Lichess piece sets (`cburnett`, `merida`, `alpha`, `staunty`), board color themes, and crisp tactile sound effects for moves, captures, checks, castles, and low-time warnings.
-4. **Phase 4 — Live Opening Names, PGN Export & Instant P2P Rematch:**
-   - Offline opening detection (`C65 Ruy Lopez: Berlin Defense`) using Lichess's public-domain `chess-openings` dataset, one-click PGN export, and instant color-swapped rematches over the existing P2P channel.
-5. **Phase 5 — 100% Local Post-Game Stockfish Analysis:**
+1. **✅ Live Now — Official Lichess `chessground` + `dartchess` Board:**
+   - Smooth `CustomPainter` piece animations, **tap-to-move AND drag-and-drop**, strict `PlayerSide` turn locking, legal move dots, last-move highlights, king-in-check glow, board coordinates (`a–h`, `1–8`), color-matched pawn promotion picker, and right-click/two-finger tactical arrows.
+2. **✅ Live Now — Premoves, Captured Pieces, Move History & P2P Rematch:**
+   - Queue premoves during blitz time scrambles, track captured pieces & material advantage (`+3`), scrub past moves (`|<` `<` `>` `>|`), copy standard PGN in 1 tap, and play color-swapped instant P2P rematches without creating a new room.
+3. **✅ Live Now — 10 Lichess Board Themes & 10 Piece Sets:**
+   - Pick from classic Lichess piece sets (`CBurnett`, `Merida`, `Alpha`, `California`, `Staunty`, `Cardinal`, `Maestro`, `Tatiana`, `Caliente`, `Pixel`) and 10 board color schemes right from the Palette (`🎨`) button.
+4. **Next — Tactile Lichess Move Sound Packs & Offline ECO Opening Names:**
+   - Move/capture/check/castle/low-time sounds from `lichess-org/lila` + live opening detection (`C65 Ruy Lopez: Berlin Defense`) using Lichess's public-domain `chess-openings` dataset.
+5. **Next — 100% Local Post-Game Stockfish Analysis:**
    - After a match ends (strictly locked during live games!), run **Stockfish WASM** (Web) or **`multistockfish`** (Android) directly on your device for an animated evaluation bar, best-move green arrows, and blunder/accuracy review — using **0% server CPU**.
-6. **Phase 6 — Live Video Chess Variants & Offline Practice:**
+6. **Next — Live Video Chess Variants & Offline Practice:**
    - Play **Chess960**, **Three-Check**, **King of the Hill**, or **Atomic** face-to-face using `dartchess`'s native variant engine, plus offline practice vs Stockfish when no friend is online.
 
 ---

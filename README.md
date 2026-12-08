@@ -3,7 +3,7 @@
 [![Flutter](https://img.shields.io/badge/Frontend-Flutter%203.x-02569B?logo=flutter)](https://flutter.dev)
 [![Go](https://img.shields.io/badge/Backend-Go%201.20%2B-00ADD8?logo=go)](https://golang.org)
 [![LiveKit](https://img.shields.io/badge/WebRTC-LiveKit%20SFU-FF6B6B?logo=webrtc)](https://livekit.io)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 **Chess Stream Arena** is a modern, real-time 1v1 video and chess streaming platform. It features synchronized audio/video feeds, random stranger matchmaking, private friend match rooms, lossless chess move synchronization over WebRTC data channels, and low-latency in-game lobby chat.
 
@@ -282,4 +282,4 @@ Chess moves, chat, and game control events are broadcast via LiveKit's **lossles
 
 - **Author**: Anurag Pandey ([@Anurag9689](https://github.com/Anurag9689))
 - **Repository**: [git@github.com:Anurag9689/chess_stream.git](https://github.com/Anurag9689/chess_stream.git)
-- **License**: MIT
+- **License**: GNU GPL-3.0 (incorporates [Lichess](https://lichess.org/source) open-source `chessground` & `dartchess` packages)
