@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_chess_board/flutter_chess_board.dart' hide Color;
@@ -8,6 +9,30 @@ import '../services/auth_service.dart';
 import '../services/match_transport.dart';
 import '../widgets/bubble_button.dart';
 import '../widgets/speech_bubble_painter.dart';
+
+/// Optional deterministic UI state used strictly by widget & screenshot tests.
+@visibleForTesting
+class SessionPreviewConfig {
+  final TransportMode mode;
+  final bool opponentConnected;
+  final String? initialPgn;
+  final int? whiteSeconds;
+  final int? blackSeconds;
+  final List<Map<String, String>> messages;
+  final bool showPopover;
+  final bool showChessButtons;
+
+  const SessionPreviewConfig({
+    this.mode = TransportMode.p2pDirect,
+    this.opponentConnected = true,
+    this.initialPgn,
+    this.whiteSeconds,
+    this.blackSeconds,
+    this.messages = const [],
+    this.showPopover = false,
+    this.showChessButtons = true,
+  });
+}
 
 class SessionScreen extends StatefulWidget {
   final bool isHost;
@@ -19,6 +44,8 @@ class SessionScreen extends StatefulWidget {
   final bool startMuted;
   final bool startCameraOff;
   final bool startChatOff;
+  @visibleForTesting
+  final SessionPreviewConfig? previewConfig;
 
   const SessionScreen({
     super.key,
@@ -31,6 +58,7 @@ class SessionScreen extends StatefulWidget {
     this.startMuted = false,
     this.startCameraOff = false,
     this.startChatOff = false,
+    this.previewConfig,
   });
 
   @override
@@ -160,6 +188,31 @@ class _SessionScreenState extends State<SessionScreen> {
       },
       onPeerReady: _onPeerReady,
     );
+
+    final preview = widget.previewConfig;
+    if (preview != null) {
+      _transport.isReady = true;
+      _transport.mode = preview.mode;
+      _transport.opponentConnected = preview.opponentConnected;
+      _transport.opponentEverJoined = preview.opponentConnected;
+      _showPopover = preview.showPopover;
+      _showChessButtons = preview.showChessButtons;
+      if (preview.whiteSeconds != null) _whiteMs = preview.whiteSeconds! * 1000;
+      if (preview.blackSeconds != null) _blackMs = preview.blackSeconds! * 1000;
+      if (preview.messages.isNotEmpty) _messages.addAll(preview.messages);
+      if (preview.initialPgn != null && preview.initialPgn!.isNotEmpty) {
+        _loadAuthoritativeBoard(pgn: preview.initialPgn);
+        _lastMoveCount = _boardController.game.history.length;
+        _lastValidPgn = _boardController.game.pgn();
+        _lastValidFen = _boardController.getFen();
+        if (preview.opponentConnected && _lastMoveCount >= 1) {
+          _turnStartedAtMs = DateTime.now().millisecondsSinceEpoch;
+        }
+      }
+      _refreshStatusMessage();
+      return;
+    }
+
     _refreshStatusMessage();
     unawaited(_transport.start());
 
@@ -301,13 +354,15 @@ class _SessionScreenState extends State<SessionScreen> {
 
   @override
   void dispose() {
-    if (widget.isHost && !_transport.opponentEverJoined) {
-      unawaited(AuthService.leaveRoom(widget.roomId));
+    if (widget.previewConfig == null) {
+      if (widget.isHost && !_transport.opponentEverJoined) {
+        unawaited(AuthService.leaveRoom(widget.roomId));
+      }
+      unawaited(_transport.dispose());
     }
     _boardController.removeListener(_onGameUpdate);
     _chessClockTimer?.cancel();
     _chatInputController.dispose();
-    unawaited(_transport.dispose());
     super.dispose();
   }
 
@@ -1515,18 +1570,25 @@ class _SessionScreenState extends State<SessionScreen> {
                                           Column(
                                             crossAxisAlignment: CrossAxisAlignment.stretch,
                                             children: [
-                                              Row(
-                                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                                children: [
-                                                  const Text(
-                                                    "Lobby Chat",
-                                                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.white70),
-                                                  ),
-                                                  Text(
-                                                    "Room ID: ${widget.roomId}",
-                                                    style: const TextStyle(fontSize: 9, color: Colors.white30, fontFamily: 'monospace'),
-                                                  ),
-                                                ],
+                                              Padding(
+                                                padding: const EdgeInsets.only(right: 22.0),
+                                                child: Row(
+                                                  children: [
+                                                    const Text(
+                                                      "Lobby Chat",
+                                                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.white70),
+                                                    ),
+                                                    const SizedBox(width: 6),
+                                                    Expanded(
+                                                      child: Text(
+                                                        widget.roomId,
+                                                        textAlign: TextAlign.right,
+                                                        overflow: TextOverflow.ellipsis,
+                                                        style: const TextStyle(fontSize: 9, color: Colors.white30, fontFamily: 'monospace'),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
                                               ),
                                               const Divider(height: 8, color: Colors.white10),
                                               Expanded(

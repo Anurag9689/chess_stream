@@ -79,7 +79,7 @@ jobs:
         working-directory: chess_stream_app
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -87,13 +87,23 @@ jobs:
         with:
           channel: stable
           cache: true
+      - name: Accept Android SDK Licenses
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
       - run: flutter pub get
       - name: Build Android Release APK
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL || 'https://chess-api.feignbird.live' }}
+          GRADLE_OPTS: "-Xmx3G -XX:MaxMetaspaceSize=1G"
         run: |
-          flutter build apk --release \
-            --dart-define=BACKEND_URL="${BACKEND_URL}"
+          set -o pipefail
+          if ! flutter build apk --release --dart-define=BACKEND_URL="${BACKEND_URL}" 2>&1 | tee /tmp/apk-build.log; then
+            ERR=$(tail -n 35 /tmp/apk-build.log | tr '\n' ' ' | sed 's/%/%25/g')
+            echo "::error title=Android APK Build Failure::${ERR}"
+            exit 1
+          fi
       - name: Package Release Assets
         working-directory: .
         run: |
