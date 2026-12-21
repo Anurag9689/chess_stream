@@ -7,6 +7,7 @@ import '../config/app_config.dart';
 import '../services/auth_service.dart';
 import '../services/board_preferences.dart';
 import '../services/chess_ai_engine.dart';
+import '../widgets/app_toast.dart';
 import 'create_session_screen.dart';
 import 'entry_screen_1.dart';
 import 'hosted_sessions_screen.dart';
@@ -180,6 +181,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _showBotSetupSheet() {
     BotProfile selectedBot = kBotProfiles[2]; // Tactician Owl (1200) default
+    BotAssistMode selectedAssist = BotAssistMode.oneStar;
     String selectedColor = 'white'; // 'white' | 'black' | 'random'
     int selectedMinutes = 10; // 0 = untimed/casual
     int selectedInc = 0;
@@ -349,7 +351,88 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                           );
                         }),
-                        const SizedBox(height: 10),
+                        const SizedBox(height: 12),
+                        const Text(
+                          'BOT ASSISTANCE MODE (1★ – 3★)',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF94A3B8),
+                            letterSpacing: 0.6,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Row(
+                          children: BotAssistMode.values.map((m) {
+                            final sel = selectedAssist == m;
+                            return Expanded(
+                              child: Padding(
+                                padding: EdgeInsets.only(
+                                  right: m == BotAssistMode.threeStars ? 0 : 6,
+                                ),
+                                child: InkWell(
+                                  borderRadius: BorderRadius.circular(10),
+                                  onTap: () =>
+                                      setSheetState(() => selectedAssist = m),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 9,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: sel
+                                          ? Colors.amberAccent
+                                              .withValues(alpha: 0.18)
+                                          : const Color(0xFF0F172A),
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(
+                                        color: sel
+                                            ? Colors.amberAccent
+                                            : const Color(0xFF334155),
+                                        width: sel ? 1.6 : 1.0,
+                                      ),
+                                    ),
+                                    child: Column(
+                                      children: [
+                                        Text(
+                                          m.starIcons,
+                                          style: const TextStyle(
+                                            fontSize: 14,
+                                            color: Colors.amberAccent,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          m == BotAssistMode.oneStar
+                                              ? 'Guided'
+                                              : (m == BotAssistMode.twoStars
+                                                  ? 'Emote Only'
+                                                  : 'Pure Mode'),
+                                          textAlign: TextAlign.center,
+                                          style: const TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.bold,
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          selectedAssist.description,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.amberAccent,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
                         const Text(
                           'PLAY AS',
                           style: TextStyle(
@@ -407,26 +490,66 @@ class _HomeScreenState extends State<HomeScreen> {
                           ],
                         ),
                         const SizedBox(height: 12),
-                        const Text(
-                          'CLOCK',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFF94A3B8),
-                            letterSpacing: 0.6,
-                          ),
+                        Builder(
+                          builder: (_) {
+                            final int effSec =
+                                selectedMinutes * 60 + selectedInc * 40;
+                            final String tcLabel =
+                                (selectedMinutes == 0 && selectedInc == 0)
+                                    ? 'No Clock (Untimed)'
+                                    : '$selectedMinutes+$selectedInc · ${effSec < 180 ? "Bullet" : (effSec < 480 ? "Blitz" : (effSec < 1500 ? "Rapid" : "Classical"))}';
+                            return Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                const Text(
+                                  'CLOCK & VARIABLE TIMING',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: Color(0xFF94A3B8),
+                                    letterSpacing: 0.6,
+                                  ),
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF06B6D4)
+                                        .withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(
+                                      color: const Color(0xFF06B6D4)
+                                          .withValues(alpha: 0.45),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    tcLabel,
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: Color(0xFF7DD3FC),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            );
+                          },
                         ),
-                        const SizedBox(height: 6),
+                        const SizedBox(height: 8),
                         Wrap(
-                          spacing: 8,
+                          spacing: 7,
                           runSpacing: 6,
                           children: [
                             for (final tc in [
                               ('No Clock', 0, 0),
+                              ('1+0', 1, 0),
                               ('3+2', 3, 2),
                               ('5+3', 5, 3),
                               ('10+0', 10, 0),
                               ('15+10', 15, 10),
+                              ('30+0', 30, 0),
                             ])
                               InkWell(
                                 borderRadius: BorderRadius.circular(8),
@@ -436,7 +559,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 }),
                                 child: Container(
                                   padding: const EdgeInsets.symmetric(
-                                    horizontal: 11,
+                                    horizontal: 10,
                                     vertical: 7,
                                   ),
                                   decoration: BoxDecoration(
@@ -465,6 +588,109 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                           ],
                         ),
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF0F172A),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: const Color(0xFF334155)),
+                          ),
+                          child: Column(
+                            children: [
+                              Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  const Text(
+                                    'Minutes per side',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                  Text(
+                                    selectedMinutes == 0 && selectedInc == 0
+                                        ? 'Untimed'
+                                        : '$selectedMinutes min',
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFF06B6D4),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              SliderTheme(
+                                data: SliderTheme.of(context).copyWith(
+                                  trackHeight: 3,
+                                  thumbShape: const RoundSliderThumbShape(
+                                    enabledThumbRadius: 7,
+                                  ),
+                                  overlayShape: const RoundSliderOverlayShape(
+                                    overlayRadius: 14,
+                                  ),
+                                ),
+                                child: Slider(
+                                  value: selectedMinutes.toDouble(),
+                                  min: 0,
+                                  max: 60,
+                                  divisions: 60,
+                                  activeColor: const Color(0xFF06B6D4),
+                                  inactiveColor: Colors.white12,
+                                  onChanged: (val) => setSheetState(
+                                    () => selectedMinutes = val.round(),
+                                  ),
+                                ),
+                              ),
+                              Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  const Text(
+                                    'Increment per move',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                  Text(
+                                    '+$selectedInc sec',
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFF06B6D4),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              SliderTheme(
+                                data: SliderTheme.of(context).copyWith(
+                                  trackHeight: 3,
+                                  thumbShape: const RoundSliderThumbShape(
+                                    enabledThumbRadius: 7,
+                                  ),
+                                  overlayShape: const RoundSliderOverlayShape(
+                                    overlayRadius: 14,
+                                  ),
+                                ),
+                                child: Slider(
+                                  value: selectedInc.toDouble(),
+                                  min: 0,
+                                  max: 60,
+                                  divisions: 60,
+                                  activeColor: const Color(0xFF06B6D4),
+                                  inactiveColor: Colors.white12,
+                                  onChanged: (val) => setSheetState(
+                                    () => selectedInc = val.round(),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                         const SizedBox(height: 18),
                         ElevatedButton.icon(
                           onPressed: () async {
@@ -484,6 +710,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   gameMinutes: selectedMinutes,
                                   incrementSeconds: selectedInc,
                                   botProfile: selectedBot,
+                                  botAssistMode: selectedAssist,
                                   startMuted: true,
                                   startCameraOff: true,
                                 ),
@@ -501,7 +728,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                           icon: const Icon(Icons.play_arrow_rounded, size: 22),
                           label: Text(
-                            'Play ${selectedBot.name} (${selectedBot.rating})',
+                            'Play ${selectedBot.name} · ${selectedAssist.shortLabel}',
                             style: const TextStyle(
                               fontSize: 15,
                               fontWeight: FontWeight.bold,
@@ -647,13 +874,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _showErrorSnackBar(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-        backgroundColor: Colors.redAccent,
-        duration: const Duration(seconds: 3),
-      ),
-    );
+    AppToast.showError(context, message);
   }
 
   Future<void> _createSession() async {

@@ -43,6 +43,33 @@ class ChessStreamApp extends StatelessWidget {
             elevation: 2,
           ),
         ),
+        snackBarTheme: SnackBarThemeData(
+          backgroundColor: const Color(0xF21E293B),
+          contentTextStyle: const TextStyle(
+            color: Color(0xFFF1F5F9),
+            fontSize: 13.5,
+            fontWeight: FontWeight.w500,
+            height: 1.35,
+          ),
+          behavior: SnackBarBehavior.floating,
+          elevation: 6,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: const BorderSide(color: Color(0xFF334155), width: 1),
+          ),
+        ),
+        tooltipTheme: TooltipThemeData(
+          decoration: BoxDecoration(
+            color: const Color(0xF21E293B),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: const Color(0xFF334155), width: 1),
+          ),
+          textStyle: const TextStyle(
+            color: Color(0xFFF1F5F9),
+            fontSize: 12,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
       ),
       home: const SplashScreen(),
     );

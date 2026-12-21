@@ -9,6 +9,7 @@ import '../services/board_preferences.dart';
 import '../services/chess_ai_engine.dart';
 import '../services/chess_game_engine.dart';
 import '../services/match_transport.dart';
+import '../widgets/app_toast.dart';
 import '../widgets/board_theme_sheet.dart';
 import '../widgets/bot_emoji_feed.dart';
 import '../widgets/speech_bubble_painter.dart';
@@ -57,6 +58,7 @@ class SessionScreen extends StatefulWidget {
   final bool startCameraOff;
   final bool startChatOff;
   final BotProfile? botProfile;
+  final BotAssistMode botAssistMode;
   @visibleForTesting
   final SessionPreviewConfig? previewConfig;
 
@@ -75,6 +77,7 @@ class SessionScreen extends StatefulWidget {
     this.startCameraOff = false,
     this.startChatOff = false,
     this.botProfile,
+    this.botAssistMode = BotAssistMode.oneStar,
     this.previewConfig,
   });
 
@@ -86,12 +89,16 @@ class _SessionScreenState extends State<SessionScreen> {
   // Authoritative Lichess dartchess engine + Chessground controller + Local AI Coach/Reviewer
   final ChessGameEngine _engine = ChessGameEngine();
   final ChessAiEngine _aiEngine = ChessAiEngine();
+  final Random _rng = Random();
   late final cg.ChessboardController _boardController;
   BoardPreferences _boardPrefs = const BoardPreferences();
 
-  // Immutable match side for this player (swaps on accepted Rematch)
+  // Immutable match side for this player (swaps on accepted Rematch or next challenger)
   late dc.Side _mySide;
   late dc.Side _boardOrientation;
+  late bool _isRoomHost;
+  bool _pendingResetForNextChallenger = false;
+  String? _pendingHostColor;
 
   // Optional past ply inspection (null == live position)
   int? _viewingPly;
@@ -156,6 +163,9 @@ class _SessionScreenState extends State<SessionScreen> {
   final ScrollController _moveListScroll = ScrollController();
 
   bool get _hasClock => widget.gameMinutes > 0 || widget.incrementSeconds > 0;
+  int get _initialClockMs => widget.gameMinutes > 0
+      ? widget.gameMinutes * 60 * 1000
+      : widget.incrementSeconds * 1000;
   bool get _isUserWhite => _mySide == dc.Side.white;
   bool get _isWhiteTurn => _engine.turn == dc.Side.white;
   bool get _isUserTurn => _engine.turn == _mySide;
@@ -173,7 +183,7 @@ class _SessionScreenState extends State<SessionScreen> {
   bool get _cameraOn => _transport?.cameraOn ?? false;
   bool get _opponentMuted => _transport?.opponentAudioMuted ?? false;
 
-  int get _viewerCount => _isBotMode ? 1 : (_opponentConnected ? 2 : 1);
+  int get _viewerCount => _isBotMode ? 0 : (_transport?.spectatorCount ?? 0);
 
   int get _botAdvantageCp {
     final botSide = _mySide.opposite;
@@ -223,8 +233,9 @@ class _SessionScreenState extends State<SessionScreen> {
         ? dc.Side.white
         : dc.Side.black;
     _boardOrientation = _mySide;
+    _isRoomHost = widget.isHost;
 
-    final initialMs = widget.gameMinutes * 60 * 1000;
+    final initialMs = _initialClockMs;
     _whiteMs = initialMs;
     _blackMs = initialMs;
 
@@ -293,6 +304,66 @@ class _SessionScreenState extends State<SessionScreen> {
             '10-minute LiveKit Relay finished — retrying free 24h Direct P2P!',
           );
         },
+        onPromotedToHost: (newColor) {
+          if (!mounted) return;
+          _freezeClocks();
+          _stopPauseCounter();
+          setState(() {
+            _isRoomHost = true;
+            _pendingHostColor = newColor;
+            if (_engine.ply >= 1 && !_isGameOver) {
+              _isGameOver = true;
+              _gameResult = _isUserWhite ? '1-0' : '0-1';
+              _gameStatusMessage =
+                  'Opponent left — You win! Now hosting for next challenger...';
+              _recordMatchOutcome(userWon: true);
+              _pendingResetForNextChallenger = true;
+            } else {
+              _pendingResetForNextChallenger = false;
+              if (newColor != null) {
+                _mySide = newColor.toLowerCase() == 'white'
+                    ? dc.Side.white
+                    : dc.Side.black;
+                _boardOrientation = _mySide;
+              }
+              _resetForRematch(swapColors: false);
+            }
+            _syncBoardController(animate: false, resetPremove: true);
+          });
+          _showActionNotification(
+            'Opponent left — you are now Host! Your table is open on Find Session.',
+          );
+        },
+        onDisconnectTimeout: () {
+          if (!mounted) return;
+          _freezeClocks();
+          _stopPauseCounter();
+          setState(() {
+            _isGameOver = true;
+            if (_engine.ply >= 2) {
+              _gameResult = _isUserWhite ? '1-0' : '0-1';
+              _gameStatusMessage =
+                  'Opponent timed out disconnecting (50s) — You win!';
+              _recordMatchOutcome(userWon: true);
+            } else {
+              _gameResult = '*';
+              _gameStatusMessage =
+                  'Opponent disconnected and did not return within 50s.';
+            }
+            _syncBoardController(animate: false, resetPremove: true);
+          });
+          _showErrorSnackBar(
+            'Opponent did not reconnect within 50s. Connection closed.',
+          );
+        },
+        onSpectatorCountChanged: (count) {
+          if (!mounted) return;
+          setState(() {});
+        },
+        onSpectatorSyncRequested: () {
+          if (!mounted) return;
+          _publishSpectatorSnapshot(force: true);
+        },
         onPeerReady: _onPeerReady,
       );
     }
@@ -332,7 +403,9 @@ class _SessionScreenState extends State<SessionScreen> {
     if (_transport != null) {
       unawaited(_transport!.start());
     } else if (_isBotMode) {
-      _botLatestComment = 'Ready when you are! Good luck!';
+      if (widget.botAssistMode.allowMessages) {
+        _botLatestComment = 'Ready when you are! Good luck!';
+      }
       if (!_isUserTurn) {
         unawaited(_triggerBotTurn());
       }
@@ -382,8 +455,11 @@ class _SessionScreenState extends State<SessionScreen> {
   Set<cg.Shape> _buildBoardShapes() {
     final shapes = <cg.Shape>{};
 
-    // Coach Hint arrow
-    if (_hintMove is dc.NormalMove && !_isViewingPast && !_isGameOver) {
+    // Coach Hint arrow (1★ Guided Mode only)
+    if (_hintMove is dc.NormalMove &&
+        (!_isBotMode || widget.botAssistMode.allowHints) &&
+        !_isViewingPast &&
+        !_isGameOver) {
       final m = _hintMove as dc.NormalMove;
       shapes.add(
         cg.Arrow(
@@ -395,8 +471,9 @@ class _SessionScreenState extends State<SessionScreen> {
       );
     }
 
-    // Active tactical alert highlight arrow
+    // Active tactical alert highlight arrow (1★ Guided Mode only)
     if (_activeAlert?.highlightMove is dc.NormalMove &&
+        (!_isBotMode || widget.botAssistMode.allowMessages) &&
         _boardPrefs.showBestMoveArrows &&
         !_reviewMode) {
       final m = _activeAlert!.highlightMove as dc.NormalMove;
@@ -505,6 +582,25 @@ class _SessionScreenState extends State<SessionScreen> {
   void _onPeerReady() {
     if (!mounted) return;
     _stopPauseCounter();
+    if (_pendingResetForNextChallenger) {
+      _pendingResetForNextChallenger = false;
+      _winsVsOpponent = 0;
+      _lossesVsOpponent = 0;
+      _drawsVsOpponent = 0;
+      _messages.clear();
+      if (_pendingHostColor != null) {
+        _mySide = _pendingHostColor!.toLowerCase() == 'white'
+            ? dc.Side.white
+            : dc.Side.black;
+        _boardOrientation = _mySide;
+        _pendingHostColor = null;
+      }
+      setState(() {
+        _resetForRematch(swapColors: false);
+      });
+      _showActionNotification('New challenger connected! Match starting.');
+      return;
+    }
     if (_engine.ply >= 1 && !_isGameOver && _turnStartedAtMs == null) {
       _turnStartedAtMs = DateTime.now().millisecondsSinceEpoch;
     }
@@ -516,6 +612,19 @@ class _SessionScreenState extends State<SessionScreen> {
       'type': 'sync_request',
       'ply': _engine.ply,
     }));
+  }
+
+  Future<void> _reopenAsHostForNextOpponent() async {
+    if (_transport == null) return;
+    final ok = await _transport!.reopenAsHost();
+    if (!mounted) return;
+    if (ok) {
+      _showActionNotification(
+        'Table re-opened as Host! Waiting for the next challenger...',
+      );
+    } else {
+      _showErrorSnackBar('Room expired — please host a new session from Home.');
+    }
   }
 
   void _freezeClocks() {
@@ -626,6 +735,7 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   void _showTacticalPopup(TacticalAlert alert) {
+    if (_isBotMode && !widget.botAssistMode.allowMessages) return;
     if (!_boardPrefs.showTacticalPopups && alert.emoji != '💡') return;
     _alertDismissTimer?.cancel();
     setState(() {
@@ -634,11 +744,25 @@ class _SessionScreenState extends State<SessionScreen> {
         _botLatestComment = '${alert.emoji} ${alert.message}';
       }
     });
-    _alertDismissTimer = Timer(const Duration(seconds: 6), () {
+    _alertDismissTimer = Timer(const Duration(seconds: 7), () {
       if (mounted) {
         setState(() => _activeAlert = null);
       }
     });
+  }
+
+  void _publishSpectatorSnapshot({bool force = false}) {
+    if (_isBotMode || _transport == null) return;
+    _transport!.publishSpectatorState({
+      'ply': _engine.ply,
+      'fen': _engine.fen,
+      'uci_history': _engine.uciHistory,
+      'white_ms': _liveWhiteMs,
+      'black_ms': _liveBlackMs,
+      'game_over': _isGameOver,
+      'result': _gameResult,
+      'status': _gameStatusMessage,
+    }, force: force);
   }
 
   void _sendSyncState() {
@@ -673,7 +797,7 @@ class _SessionScreenState extends State<SessionScreen> {
     _lastMateWhite = null;
     _gameResult = '*';
     _timeoutBroadcasted = false;
-    final initialMs = widget.gameMinutes * 60 * 1000;
+    final initialMs = _initialClockMs;
     _whiteMs = initialMs;
     _blackMs = initialMs;
     _turnStartedAtMs = null;
@@ -697,7 +821,7 @@ class _SessionScreenState extends State<SessionScreen> {
     _alertDismissTimer?.cancel();
     _pauseElapsedTimer?.cancel();
     if (widget.previewConfig == null && _transport != null) {
-      if (widget.isHost && !_transport!.opponentEverJoined) {
+      if (_isRoomHost && !_transport!.opponentEverJoined) {
         unawaited(AuthService.leaveRoom(widget.roomId));
       }
       unawaited(_transport!.dispose());
@@ -761,17 +885,19 @@ class _SessionScreenState extends State<SessionScreen> {
     _scrollMoveListToEnd();
 
     if (_isBotMode) {
-      final alert = _aiEngine.detectTacticalAlert(
-        beforePos: beforePos,
-        afterPos: _engine.position,
-        lastMove: move,
-        lastSan: record.san,
-        uciHistory: _engine.uciHistory,
-        humanSide: _mySide,
-        evalBeforeWhiteCp: evalBefore,
-        evalAfterWhiteCp: evalAfter,
-      );
-      if (alert != null) _showTacticalPopup(alert);
+      if (widget.botAssistMode.allowMessages) {
+        final alert = _aiEngine.detectTacticalAlert(
+          beforePos: beforePos,
+          afterPos: _engine.position,
+          lastMove: move,
+          lastSan: record.san,
+          uciHistory: _engine.uciHistory,
+          humanSide: _mySide,
+          evalBeforeWhiteCp: evalBefore,
+          evalAfterWhiteCp: evalAfter,
+        );
+        if (alert != null) _showTacticalPopup(alert);
+      }
       if (!_isGameOver) {
         unawaited(_triggerBotTurn());
       }
@@ -796,6 +922,8 @@ class _SessionScreenState extends State<SessionScreen> {
       'white_ms': _whiteMs,
       'black_ms': _blackMs,
     }));
+    // Zero-overhead when 0 spectators; updates ≤3 live watchers instantaneously!
+    _publishSpectatorSnapshot();
   }
 
   Future<void> _triggerBotTurn() async {
@@ -822,9 +950,32 @@ class _SessionScreenState extends State<SessionScreen> {
     );
     if (!mounted || cancel.isCancelled || _isGameOver) return;
 
-    final elapsed = DateTime.now().millisecondsSinceEpoch - startTs;
-    if (elapsed < 380) {
-      await Future.delayed(Duration(milliseconds: 380 - elapsed));
+    // Realistic human-like bot thinking time:
+    //  - Timed match: continuous random delay in [0.5s .. 5.5s] while Bot's clock ticks down!
+    //  - Untimed casual match: brisk natural [0.5s .. 1.4s] think
+    final int targetDelayMs;
+    if (_hasClock) {
+      final rawMs = (500 + _rng.nextDouble() * 5000).round();
+      final botRemMs =
+          _engine.turn == dc.Side.white ? _liveWhiteMs : _liveBlackMs;
+      if (botRemMs > 0) {
+        final floorMs = botRemMs <= 1500 ? 200 : 450;
+        final capMs = max(floorMs, (botRemMs * 0.40).round());
+        targetDelayMs = min(rawMs, capMs);
+      } else {
+        targetDelayMs = rawMs;
+      }
+    } else {
+      targetDelayMs = (500 + _rng.nextDouble() * 900).round();
+    }
+
+    int remainingWait =
+        targetDelayMs - (DateTime.now().millisecondsSinceEpoch - startTs);
+    while (remainingWait > 0 && mounted && !cancel.isCancelled && !_isGameOver) {
+      final step = min(120, remainingWait);
+      await Future.delayed(Duration(milliseconds: step));
+      remainingWait =
+          targetDelayMs - (DateTime.now().millisecondsSinceEpoch - startTs);
     }
     if (!mounted || cancel.isCancelled || _isGameOver) return;
 
@@ -871,23 +1022,25 @@ class _SessionScreenState extends State<SessionScreen> {
     });
     _scrollMoveListToEnd();
 
-    final alert = _aiEngine.detectTacticalAlert(
-      beforePos: beforePos,
-      afterPos: _engine.position,
-      lastMove: result.move,
-      lastSan: rec.san,
-      uciHistory: _engine.uciHistory,
-      humanSide: _mySide,
-      evalBeforeWhiteCp: evalBefore,
-      evalAfterWhiteCp: result.evalWhiteCp,
-    );
-    if (alert != null) {
-      _showTacticalPopup(alert);
-    } else {
-      final mood = BotMood.fromAdvantage(_botAdvantageCp);
-      setState(() {
-        _botLatestComment = 'Played ${rec.san} · ${mood.label}';
-      });
+    if (widget.botAssistMode.allowMessages) {
+      final alert = _aiEngine.detectTacticalAlert(
+        beforePos: beforePos,
+        afterPos: _engine.position,
+        lastMove: result.move,
+        lastSan: rec.san,
+        uciHistory: _engine.uciHistory,
+        humanSide: _mySide,
+        evalBeforeWhiteCp: evalBefore,
+        evalAfterWhiteCp: result.evalWhiteCp,
+      );
+      if (alert != null) {
+        _showTacticalPopup(alert);
+      } else {
+        final mood = BotMood.fromAdvantage(_botAdvantageCp);
+        setState(() {
+          _botLatestComment = 'Played ${rec.san} · ${mood.label}';
+        });
+      }
     }
 
     if (!_isGameOver) {
@@ -896,11 +1049,11 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   Future<void> _requestHint() async {
+    if (_isBotMode && !widget.botAssistMode.allowHints) return;
     if (_isGameOver || !_isUserTurn || _botThinking) {
       _showActionNotification('Hints are available on your turn!');
       return;
     }
-    _showActionNotification('Thinking of the strongest move...');
     final hint = await _aiEngine.computeHint(
       _engine.position,
       depth: _boardPrefs.engineDepth.clamp(2, 4),
@@ -912,8 +1065,14 @@ class _SessionScreenState extends State<SessionScreen> {
     _showTacticalPopup(hint.alert);
   }
 
-  /// Opens Lichess-style Post-Match / Live Engine Review (works in BOTH PvP & Bot!).
+  /// Opens Lichess-style Post-Match Engine Review (ONLY available after the match ends!).
   Future<void> _openEngineReview() async {
+    if (!_isGameOver && widget.previewConfig?.openReviewMode != true) {
+      _showActionNotification(
+        'Engine Review unlocks as soon as the match is completed.',
+      );
+      return;
+    }
     setState(() {
       _reviewMode = true;
       _viewingPly = _engine.ply;
@@ -1091,6 +1250,7 @@ class _SessionScreenState extends State<SessionScreen> {
           _syncBoardController(animate: true, resetPremove: _isGameOver);
         });
         _scrollMoveListToEnd();
+        _publishSpectatorSnapshot();
 
         if (!_isGameOver) {
           _tryExecuteQueuedPremove();
@@ -1098,7 +1258,7 @@ class _SessionScreenState extends State<SessionScreen> {
       } else if (type == 'sync_request') {
         final int peerPly = (json['ply'] as num?)?.toInt() ?? 0;
         if (_engine.ply > peerPly ||
-            (_engine.ply == peerPly && widget.isHost) ||
+            (_engine.ply == peerPly && _isRoomHost) ||
             _isGameOver) {
           _sendSyncState();
         }
@@ -1130,7 +1290,7 @@ class _SessionScreenState extends State<SessionScreen> {
         }
 
         if (peerPly > _engine.ply ||
-            (peerPly == _engine.ply && !widget.isHost) ||
+            (peerPly == _engine.ply && !_isRoomHost) ||
             (peerGameOver && !_isGameOver)) {
           setState(() {
             _viewingPly = null;
@@ -1223,16 +1383,19 @@ class _SessionScreenState extends State<SessionScreen> {
     });
 
     if (_isBotMode) {
-      final mood = BotMood.fromAdvantage(_botAdvantageCp);
-      Future.delayed(const Duration(milliseconds: 450), () {
-        if (!mounted) return;
-        setState(() {
-          _messages.add({
-            'user': widget.botProfile!.name,
-            'msg': '${mood.emoji} ${mood.label}! Try tapping 💡 Hint if you want a tip.',
+      if (widget.botAssistMode.allowMessages) {
+        final mood = BotMood.fromAdvantage(_botAdvantageCp);
+        Future.delayed(const Duration(milliseconds: 450), () {
+          if (!mounted) return;
+          setState(() {
+            _messages.add({
+              'user': widget.botProfile!.name,
+              'msg':
+                  '${mood.emoji} ${mood.label}! Tap 💡 Hint anytime for a move suggestion.',
+            });
           });
         });
-      });
+      }
       return;
     }
 
@@ -1288,25 +1451,29 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   void _showActionNotification(String msg) {
-    ScaffoldMessenger.of(context).hideCurrentSnackBar();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(msg),
-        backgroundColor: const Color(0xFF7C3AED),
-        duration: const Duration(seconds: 3),
-      ),
-    );
+    final lower = msg.toLowerCase();
+    final AppToastType type;
+    if (lower.contains('paused') ||
+        lower.contains('waiting') ||
+        lower.contains('disconnected')) {
+      type = AppToastType.warning;
+    } else if (lower.contains('copied') ||
+        lower.contains('connected') ||
+        lower.contains('win') ||
+        lower.contains('accepted') ||
+        lower.contains('starting') ||
+        lower.contains('re-listed') ||
+        lower.contains('promoted') ||
+        lower.contains('host')) {
+      type = AppToastType.success;
+    } else {
+      type = AppToastType.info;
+    }
+    AppToast.show(context, msg, type: type);
   }
 
   void _showErrorSnackBar(String message) {
-    ScaffoldMessenger.of(context).hideCurrentSnackBar();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-        backgroundColor: Colors.redAccent,
-        duration: const Duration(seconds: 3),
-      ),
-    );
+    AppToast.showError(context, message);
   }
 
   void _showReceiveDrawOfferDialog() {
@@ -1491,22 +1658,31 @@ class _SessionScreenState extends State<SessionScreen> {
       badgeColor = Colors.greenAccent;
       badgeText = _transport!.forceP2P ? 'P2P 24h' : 'P2P 24h';
     } else if (mode == TransportMode.livekitCloud) {
-      final rem = _transport!.livekitRemainingSeconds ?? 600;
-      badgeColor = rem <= 60
+      final rem = _transport!.livekitRemainingSeconds;
+      badgeColor = (rem ?? 600) <= 60
           ? Colors.redAccent
-          : (rem <= 120 ? Colors.amberAccent : const Color(0xFF06B6D4));
-      badgeText = _transport!.badgeLabel;
+          : ((rem ?? 600) <= 120 ? Colors.amberAccent : const Color(0xFF06B6D4));
+      if (rem != null) {
+        final m = (rem ~/ 60).toString().padLeft(2, '0');
+        final s = (rem % 60).toString().padLeft(2, '0');
+        badgeText = 'Relay $m:$s';
+      } else {
+        badgeText = 'Relay 10m';
+      }
     } else if (mode == TransportMode.reconnectingP2P) {
       badgeColor = Colors.orangeAccent;
       badgeText = 'Paused';
+    } else if (mode == TransportMode.waitingForPeer) {
+      badgeColor = Colors.white70;
+      badgeText = _transport!.forceP2P ? 'P2P Wait' : 'Waiting';
     } else {
       badgeColor = Colors.white70;
-      badgeText = _transport?.badgeLabel ?? 'Live';
+      badgeText = 'Connecting';
     }
 
     return Container(
-      height: compact ? 30 : 36,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      height: compact ? 34 : 40,
+      padding: EdgeInsets.symmetric(horizontal: compact ? 6 : 8),
       decoration: const BoxDecoration(
         color: Color(0xFF0B1120),
         border: Border(bottom: BorderSide(color: Color(0xFF1E293B), width: 1)),
@@ -1517,9 +1693,9 @@ class _SessionScreenState extends State<SessionScreen> {
           GestureDetector(
             onTap: _hangUpAndExit,
             child: const Padding(
-              padding: EdgeInsets.only(right: 6),
+              padding: EdgeInsets.only(right: 5),
               child: Icon(Icons.arrow_back_ios_new,
-                  size: 14, color: Colors.white70),
+                  size: 16, color: Colors.white70),
             ),
           ),
           // Connection / Room Badge (tappable to copy code in PvP!)
@@ -1533,10 +1709,11 @@ class _SessionScreenState extends State<SessionScreen> {
                     );
                   },
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 6 : 8, vertical: 3.5),
               decoration: BoxDecoration(
                 color: badgeColor.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(6),
+                borderRadius: BorderRadius.circular(7),
                 border: Border.all(color: badgeColor.withValues(alpha: 0.55)),
               ),
               child: Row(
@@ -1550,18 +1727,18 @@ class _SessionScreenState extends State<SessionScreen> {
                       shape: BoxShape.circle,
                     ),
                   ),
-                  const SizedBox(width: 5),
+                  const SizedBox(width: 4),
                   Text(
                     badgeText,
                     style: TextStyle(
-                      fontSize: 10,
+                      fontSize: compact ? 10.5 : 11.5,
                       fontWeight: FontWeight.w800,
                       color: badgeColor,
                     ),
                   ),
                   if (!_isBotMode) ...[
-                    const SizedBox(width: 4),
-                    Icon(Icons.copy, size: 10, color: badgeColor),
+                    const SizedBox(width: 3),
+                    Icon(Icons.copy, size: 11, color: badgeColor),
                   ],
                 ],
               ),
@@ -1574,35 +1751,39 @@ class _SessionScreenState extends State<SessionScreen> {
               _displayTitle,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 11,
+              style: TextStyle(
+                fontSize: compact ? 11.5 : 12.5,
                 fontWeight: FontWeight.w700,
-                color: Colors.white70,
+                color: Colors.white,
               ),
             ),
           ),
-          const SizedBox(width: 6),
-          // 1. People watching / in arena
+          const SizedBox(width: 4),
+          // 1. Live spectators watching
           _metricChip(
             Icons.visibility_outlined,
             '$_viewerCount',
-            const Color(0xFF94A3B8),
-            tooltip: 'People watching / in room',
+            const Color(0xFFCBD5E1),
+            compact: compact,
+            tooltip:
+                '$_viewerCount/${_transport?.maxSpectators ?? 50} spectators watching this match',
           ),
-          const SizedBox(width: 5),
+          const SizedBox(width: 4),
           // 2. Daily gained points
           _metricChip(
             Icons.bolt,
             '+$_dailyPoints',
             Colors.amberAccent,
+            compact: compact,
             tooltip: 'Daily gained arena points',
           ),
-          const SizedBox(width: 5),
+          const SizedBox(width: 4),
           // 3. Head-to-head wins vs this opponent
           _metricChip(
             Icons.emoji_events_outlined,
             '$_winsVsOpponent-$_lossesVsOpponent',
             Colors.greenAccent,
+            compact: compact,
             tooltip:
                 'Session score vs opponent (W:$_winsVsOpponent L:$_lossesVsOpponent D:$_drawsVsOpponent)',
           ),
@@ -1615,26 +1796,28 @@ class _SessionScreenState extends State<SessionScreen> {
     IconData icon,
     String value,
     Color color, {
+    bool compact = false,
     required String tooltip,
   }) {
     return Tooltip(
       message: tooltip,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        padding: EdgeInsets.symmetric(
+            horizontal: compact ? 5 : 7, vertical: 3),
         decoration: BoxDecoration(
           color: const Color(0xFF1E293B),
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: color.withValues(alpha: 0.3)),
+          borderRadius: BorderRadius.circular(7),
+          border: Border.all(color: color.withValues(alpha: 0.35)),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 11, color: color),
+            Icon(icon, size: compact ? 12 : 13, color: color),
             const SizedBox(width: 3),
             Text(
               value,
               style: TextStyle(
-                fontSize: 10,
+                fontSize: compact ? 10.5 : 11.5,
                 fontWeight: FontWeight.w800,
                 color: color,
                 fontFamily: 'monospace',
@@ -1660,27 +1843,27 @@ class _SessionScreenState extends State<SessionScreen> {
     final bool lowTime = _hasClock && timer.inSeconds <= 20 && isActive;
 
     return Container(
-      height: 32,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      height: 36,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
       color: const Color(0xFF111827),
       child: Row(
         children: [
           Container(
-            width: 7,
-            height: 7,
+            width: 8,
+            height: 8,
             decoration: BoxDecoration(
               color: isOnline ? Colors.greenAccent : Colors.orangeAccent,
               shape: BoxShape.circle,
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 7),
           Flexible(
             child: Text(
               name,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
-                fontSize: 12,
+                fontSize: 13.5,
                 fontWeight: FontWeight.w700,
                 color: Colors.white,
               ),
@@ -1701,28 +1884,28 @@ class _SessionScreenState extends State<SessionScreen> {
           const SizedBox(width: 6),
           if (_hasClock)
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
               decoration: BoxDecoration(
                 color: lowTime
                     ? Colors.red.shade900
                     : (isActive
                         ? const Color(0xFF0E7490)
                         : const Color(0xFF1F2937)),
-                borderRadius: BorderRadius.circular(5),
+                borderRadius: BorderRadius.circular(6),
                 border: Border.all(
                   color: lowTime
                       ? Colors.redAccent
                       : (isActive ? const Color(0xFF22D3EE) : Colors.white12),
-                  width: 1,
+                  width: 1.2,
                 ),
               ),
               child: Text(
                 _formatDuration(timer),
                 style: TextStyle(
-                  fontSize: 15,
+                  fontSize: 17,
                   fontWeight: FontWeight.w900,
                   fontFamily: 'monospace',
-                  color: isActive ? Colors.white : Colors.white60,
+                  color: isActive ? Colors.white : Colors.white70,
                 ),
               ),
             )
@@ -1730,9 +1913,9 @@ class _SessionScreenState extends State<SessionScreen> {
             const Text(
               '∞ Casual',
               style: TextStyle(
-                fontSize: 11,
-                color: Colors.white54,
-                fontWeight: FontWeight.w600,
+                fontSize: 12.5,
+                color: Colors.white60,
+                fontWeight: FontWeight.w700,
               ),
             ),
         ],
@@ -1818,11 +2001,11 @@ class _SessionScreenState extends State<SessionScreen> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        'Paused (${_formatDuration(Duration(seconds: _pausedSeconds))}) · ${_transport?.pauseReason ?? "Waiting for opponent..."}',
+                        'Paused · ${_formatDuration(Duration(seconds: _transport?.disconnectRemainingSeconds ?? 0))} left · ${_transport?.pauseReason ?? "Waiting for opponent..."}',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                          fontSize: 11,
+                          fontSize: 12,
                           fontWeight: FontWeight.w700,
                           color: Colors.orangeAccent,
                         ),
@@ -1852,66 +2035,7 @@ class _SessionScreenState extends State<SessionScreen> {
               ),
             ),
 
-          // Floating Tactical / Threat / Hint Popup Banner
-          if (_activeAlert != null && !_opponentPaused)
-            Positioned(
-              top: 8,
-              left: evalW + gap + 8,
-              right: 8,
-              child: GestureDetector(
-                onTap: () => setState(() => _activeAlert = null),
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                  decoration: BoxDecoration(
-                    color: const Color(0xF00F172A),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: _activeAlert!.color, width: 1.4),
-                    boxShadow: [
-                      BoxShadow(
-                        color: _activeAlert!.color.withValues(alpha: 0.25),
-                        blurRadius: 10,
-                      ),
-                    ],
-                  ),
-                  child: Row(
-                    children: [
-                      Text(_activeAlert!.emoji,
-                          style: const TextStyle(fontSize: 18)),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              _activeAlert!.title,
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w800,
-                                color: _activeAlert!.color,
-                              ),
-                            ),
-                            Text(
-                              _activeAlert!.message,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 10,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const Icon(Icons.close, size: 14, color: Colors.white54),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-
-          // Game Over Banner with 1-Tap Engine Review & Rematch!
+          // Game Over Banner with 1-Tap Engine Review & Rematch! (No bot alerts ever cover the board!)
           if (_isGameOver && !_reviewMode)
             Positioned(
               bottom: 10,
@@ -1938,46 +2062,76 @@ class _SessionScreenState extends State<SessionScreen> {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      alignment: WrapAlignment.center,
                       children: [
-                        ElevatedButton.icon(
-                          onPressed: _openEngineReview,
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFF06B6D4),
-                            foregroundColor: Colors.black,
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 12, vertical: 7),
-                            minimumSize: Size.zero,
-                          ),
-                          icon: const Icon(Icons.analytics_outlined, size: 15),
-                          label: const Text(
-                            'Engine Review',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w900,
+                        if (_engine.history.isNotEmpty)
+                          ElevatedButton.icon(
+                            onPressed: _openEngineReview,
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF06B6D4),
+                              foregroundColor: Colors.black,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                              minimumSize: Size.zero,
+                            ),
+                            icon:
+                                const Icon(Icons.analytics_outlined, size: 16),
+                            label: const Text(
+                              'Engine Review',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w900,
+                              ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        ElevatedButton.icon(
-                          onPressed: _offerRematch,
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFF7C3AED),
-                            foregroundColor: Colors.white,
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 12, vertical: 7),
-                            minimumSize: Size.zero,
-                          ),
-                          icon: const Icon(Icons.replay, size: 15),
-                          label: const Text(
-                            'Rematch',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.bold,
+                        if (_isBotMode || _opponentConnected)
+                          ElevatedButton.icon(
+                            onPressed: _offerRematch,
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF7C3AED),
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                              minimumSize: Size.zero,
+                            ),
+                            icon: const Icon(Icons.replay, size: 16),
+                            label: const Text(
+                              'Rematch',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          )
+                        else if (!_isBotMode &&
+                            (_transport?.disconnectTimedOut ?? false))
+                          ElevatedButton.icon(
+                            onPressed: _reopenAsHostForNextOpponent,
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.greenAccent.shade700,
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                              minimumSize: Size.zero,
+                            ),
+                            icon: const Icon(Icons.person_search, size: 16),
+                            label: const Text(
+                              'Wait as Host',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                              ),
                             ),
                           ),
-                        ),
                       ],
                     ),
                   ],
@@ -1989,15 +2143,15 @@ class _SessionScreenState extends State<SessionScreen> {
     );
   }
 
-  /// Slim Controls Strip (matching the mockup's `controls` box + pink Chat Overlay Button!)
+  /// Comfortable, Eye-Friendly Controls Strip (matching the mockup's `controls` box + pink Chat Overlay Button!)
   Widget _buildControlsStrip() {
     return Container(
-      height: 50,
-      padding: const EdgeInsets.symmetric(horizontal: 4),
+      height: 64,
+      padding: const EdgeInsets.symmetric(horizontal: 6),
       decoration: const BoxDecoration(
         color: Color(0xFF111827),
         border: Border.symmetric(
-          horizontal: BorderSide(color: Color(0xFF1E293B), width: 1),
+          horizontal: BorderSide(color: Color(0xFF1E293B), width: 1.2),
         ),
       ),
       child: LayoutBuilder(
@@ -2008,94 +2162,97 @@ class _SessionScreenState extends State<SessionScreen> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceEvenly,
               children: [
-          if (!_isBotMode) ...[
-            _compactControlIcon(
-              icon: _micMuted ? Icons.mic_off : Icons.mic,
-              label: _micMuted ? 'Muted' : 'Mic',
-              color: _micMuted ? Colors.redAccent : const Color(0xFF7C3AED),
-              onTap: _toggleMic,
-            ),
-            _compactControlIcon(
-              icon: _cameraOn ? Icons.videocam : Icons.videocam_off,
-              label: _cameraOn ? 'Cam' : 'Off',
-              color: _cameraOn ? const Color(0xFF06B6D4) : Colors.redAccent,
-              onTap: _toggleCam,
-            ),
-          ] else ...[
-            _compactControlIcon(
-              icon: Icons.lightbulb_outline,
-              label: 'Hint',
-              color: Colors.amberAccent,
-              onTap: _requestHint,
-            ),
-          ],
+                if (!_isBotMode) ...[
+                  _compactControlIcon(
+                    icon: _micMuted ? Icons.mic_off : Icons.mic,
+                    label: _micMuted ? 'Muted' : 'Mic',
+                    color:
+                        _micMuted ? Colors.redAccent : const Color(0xFF7C3AED),
+                    onTap: _toggleMic,
+                  ),
+                  _compactControlIcon(
+                    icon: _cameraOn ? Icons.videocam : Icons.videocam_off,
+                    label: _cameraOn ? 'Cam' : 'Cam Off',
+                    color:
+                        _cameraOn ? const Color(0xFF06B6D4) : Colors.redAccent,
+                    onTap: _toggleCam,
+                  ),
+                ] else if (widget.botAssistMode.allowHints) ...[
+                  _compactControlIcon(
+                    icon: Icons.lightbulb_outline,
+                    label: 'Hint',
+                    color: Colors.amberAccent,
+                    onTap: _requestHint,
+                  ),
+                ],
 
-          // CHAT OVERLAY BUTTON (opens from bottom, dismissible by tapping anywhere or X!)
-          _compactControlIcon(
-            icon: Icons.chat_bubble_outline,
-            label: 'Chat',
-            color: const Color(0xFFEC4899),
-            badgeCount: _unreadChatCount,
-            onTap: _openChatBottomSheet,
-          ),
+                // CHAT OVERLAY BUTTON (opens from bottom, dismissible by tapping anywhere or X!)
+                _compactControlIcon(
+                  icon: Icons.chat_bubble_outline,
+                  label: 'Chat',
+                  color: const Color(0xFFEC4899),
+                  badgeCount: _unreadChatCount,
+                  onTap: _openChatBottomSheet,
+                ),
 
-          if (_isGameOver || _reviewMode)
-            _compactControlIcon(
-              icon: _reviewMode
-                  ? Icons.close_fullscreen
-                  : Icons.analytics_outlined,
-              label: _reviewMode ? 'Exit Rev' : 'Review',
-              color: const Color(0xFF06B6D4),
-              onTap: () {
-                if (_reviewMode) {
-                  setState(() {
-                    _reviewMode = false;
-                    _viewingPly = null;
-                    _syncBoardController(animate: false);
-                  });
-                } else {
-                  unawaited(_openEngineReview());
-                }
-              },
-            )
-          else ...[
-            _compactControlIcon(
-              icon: Icons.flag_outlined,
-              label: 'Resign',
-              color: Colors.redAccent,
-              onTap: _resign,
-            ),
-            _compactControlIcon(
-              icon: Icons.handshake_outlined,
-              label: 'Draw',
-              color: Colors.amber,
-              onTap: _offerDraw,
-            ),
-          ],
+                if (_isGameOver || _reviewMode)
+                  _compactControlIcon(
+                    icon: _reviewMode
+                        ? Icons.close_fullscreen
+                        : Icons.analytics_outlined,
+                    label: _reviewMode ? 'Close Rev' : 'Review',
+                    color: const Color(0xFF06B6D4),
+                    onTap: () {
+                      if (_reviewMode) {
+                        setState(() {
+                          _reviewMode = false;
+                          _viewingPly = null;
+                          _syncBoardController(animate: false);
+                        });
+                      } else {
+                        unawaited(_openEngineReview());
+                      }
+                    },
+                  )
+                else ...[
+                  _compactControlIcon(
+                    icon: Icons.flag_outlined,
+                    label: 'Resign',
+                    color: Colors.redAccent,
+                    onTap: _resign,
+                  ),
+                  if (!_isBotMode)
+                    _compactControlIcon(
+                      icon: Icons.handshake_outlined,
+                      label: 'Draw',
+                      color: Colors.amber,
+                      onTap: _offerDraw,
+                    ),
+                ],
 
-          _compactControlIcon(
-            icon: Icons.flip,
-            label: 'Flip',
-            color: Colors.blueAccent,
-            onTap: () => setState(
-              () => _boardOrientation = _boardOrientation.opposite,
-            ),
-          ),
+                _compactControlIcon(
+                  icon: Icons.flip,
+                  label: 'Flip',
+                  color: Colors.lightBlueAccent,
+                  onTap: () => setState(
+                    () => _boardOrientation = _boardOrientation.opposite,
+                  ),
+                ),
 
-          _compactControlIcon(
-            icon: Icons.tune,
-            label: 'More',
-            color: Colors.white70,
-            onTap: () => setState(() => _showPopover = !_showPopover),
-          ),
+                _compactControlIcon(
+                  icon: Icons.tune,
+                  label: 'More',
+                  color: Colors.white,
+                  onTap: () => setState(() => _showPopover = !_showPopover),
+                ),
 
-          _compactControlIcon(
-            icon: Icons.call_end,
-            label: 'Leave',
-            color: Colors.red,
-            filled: true,
-            onTap: _hangUpAndExit,
-          ),
+                _compactControlIcon(
+                  icon: Icons.call_end,
+                  label: 'Leave',
+                  color: Colors.red,
+                  filled: true,
+                  onTap: _hangUpAndExit,
+                ),
               ],
             ),
           ),
@@ -2113,10 +2270,10 @@ class _SessionScreenState extends State<SessionScreen> {
     bool filled = false,
   }) {
     return InkWell(
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(12),
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
         child: Stack(
           clipBehavior: Clip.none,
           children: [
@@ -2125,49 +2282,49 @@ class _SessionScreenState extends State<SessionScreen> {
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Container(
-                  width: 30,
-                  height: 24,
+                  width: 44,
+                  height: 34,
                   decoration: BoxDecoration(
-                    color: filled ? color : color.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(7),
+                    color: filled ? color : color.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(10),
                     border: Border.all(
-                      color: color.withValues(alpha: filled ? 1.0 : 0.55),
-                      width: 1,
+                      color: color.withValues(alpha: filled ? 1.0 : 0.7),
+                      width: 1.3,
                     ),
                   ),
                   child: Icon(
                     icon,
-                    size: 14,
+                    size: 21,
                     color: filled ? Colors.white : color,
                   ),
                 ),
-                const SizedBox(height: 2),
+                const SizedBox(height: 3),
                 Text(
                   label,
                   style: const TextStyle(
-                    fontSize: 8.5,
-                    height: 1.0,
+                    fontSize: 11.5,
+                    height: 1.05,
                     fontWeight: FontWeight.w700,
-                    color: Colors.white70,
+                    color: Colors.white,
                   ),
                 ),
               ],
             ),
             if (badgeCount > 0)
               Positioned(
-                top: -3,
-                right: -4,
+                top: -4,
+                right: -5,
                 child: Container(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                      const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
                   decoration: BoxDecoration(
                     color: const Color(0xFFEC4899),
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(10),
                   ),
                   child: Text(
                     badgeCount > 9 ? '9+' : '$badgeCount',
                     style: const TextStyle(
-                      fontSize: 8,
+                      fontSize: 10,
                       fontWeight: FontWeight.w900,
                       color: Colors.white,
                     ),
@@ -2283,10 +2440,13 @@ class _SessionScreenState extends State<SessionScreen> {
       );
       return BotEmojiFeed(
         bot: widget.botProfile!,
+        assistMode: widget.botAssistMode,
         mood: mood,
         botAdvantageCp: _botAdvantageCp,
         isThinking: _botThinking,
-        latestComment: _botLatestComment,
+        activeAlert: widget.botAssistMode.allowMessages ? _activeAlert : null,
+        latestComment:
+            widget.botAssistMode.allowMessages ? _botLatestComment : null,
       );
     }
     final mode = _transport?.mode;
@@ -2311,7 +2471,7 @@ class _SessionScreenState extends State<SessionScreen> {
     }
     if (_isBotMode && !_cameraOn) {
       return Container(
-        padding: const EdgeInsets.all(8),
+        padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(
           color: const Color(0xFF1E293B),
           borderRadius: BorderRadius.circular(10),
@@ -2322,10 +2482,12 @@ class _SessionScreenState extends State<SessionScreen> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Text(
-              'You · Tactical Coach',
-              style: TextStyle(
-                fontSize: 10.5,
+            Text(
+              'You · ${widget.botAssistMode.shortLabel}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12.5,
                 fontWeight: FontWeight.bold,
                 color: Color(0xFF06B6D4),
               ),
@@ -2336,45 +2498,43 @@ class _SessionScreenState extends State<SessionScreen> {
               maxLines: 2,
               textAlign: TextAlign.center,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 10, color: Colors.white70),
+              style: const TextStyle(fontSize: 11.5, color: Colors.white70),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
             Wrap(
-              spacing: 6,
-              runSpacing: 4,
+              spacing: 8,
+              runSpacing: 6,
               alignment: WrapAlignment.center,
               children: [
-                ActionChip(
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  backgroundColor: Colors.amberAccent.withValues(alpha: 0.16),
-                  side: const BorderSide(color: Colors.amberAccent),
-                  label: const Text(
-                    '💡 Hint',
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.amberAccent,
+                if (widget.botAssistMode.allowHints && !_isGameOver)
+                  ActionChip(
+                    backgroundColor: Colors.amberAccent.withValues(alpha: 0.16),
+                    side: const BorderSide(color: Colors.amberAccent),
+                    label: const Text(
+                      '💡 Hint',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.amberAccent,
+                      ),
                     ),
+                    onPressed: _requestHint,
                   ),
-                  onPressed: _requestHint,
-                ),
-                ActionChip(
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  backgroundColor:
-                      const Color(0xFF06B6D4).withValues(alpha: 0.16),
-                  side: const BorderSide(color: Color(0xFF06B6D4)),
-                  label: const Text(
-                    '📊 Review',
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF06B6D4),
+                if (_isGameOver && _engine.history.isNotEmpty)
+                  ActionChip(
+                    backgroundColor:
+                        const Color(0xFF06B6D4).withValues(alpha: 0.16),
+                    side: const BorderSide(color: Color(0xFF06B6D4)),
+                    label: const Text(
+                      '📊 Review',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF06B6D4),
+                      ),
                     ),
+                    onPressed: _openEngineReview,
                   ),
-                  onPressed: _openEngineReview,
-                ),
               ],
             ),
           ],
@@ -2395,7 +2555,7 @@ class _SessionScreenState extends State<SessionScreen> {
     final entry = _reviewSummary?.entryForPly(_activePly);
 
     return Container(
-      padding: const EdgeInsets.all(8),
+      padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: const Color(0xFF1E293B),
         borderRadius: BorderRadius.circular(10),
@@ -2406,15 +2566,15 @@ class _SessionScreenState extends State<SessionScreen> {
         children: [
           Row(
             children: [
-              const Icon(Icons.psychology, size: 14, color: Color(0xFF06B6D4)),
-              const SizedBox(width: 4),
+              const Icon(Icons.psychology, size: 16, color: Color(0xFF06B6D4)),
+              const SizedBox(width: 5),
               Expanded(
                 child: Text(
                   'Engine (D${_boardPrefs.engineDepth} · ${_boardPrefs.engineMultiPv}L)',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                    fontSize: 10.5,
+                    fontSize: 12.5,
                     fontWeight: FontWeight.w800,
                     color: Colors.white,
                   ),
@@ -2422,42 +2582,42 @@ class _SessionScreenState extends State<SessionScreen> {
               ),
               GestureDetector(
                 onTap: () => _openBoardThemeSheet(focusEngine: true),
-                child: const Icon(Icons.settings, size: 14, color: Colors.white70),
+                child: const Icon(Icons.settings, size: 18, color: Colors.white),
               ),
             ],
           ),
           if (_reviewComputing) ...[
-            const SizedBox(height: 4),
+            const SizedBox(height: 5),
             LinearProgressIndicator(
               value: _reviewTotalPlies > 0
                   ? _reviewDonePlies / _reviewTotalPlies
                   : null,
-              minHeight: 3,
+              minHeight: 4,
               backgroundColor: Colors.white12,
               valueColor:
                   const AlwaysStoppedAnimation<Color>(Color(0xFF06B6D4)),
             ),
             Text(
               'Reviewing move $_reviewDonePlies/$_reviewTotalPlies...',
-              style: const TextStyle(fontSize: 9, color: Colors.white54),
+              style: const TextStyle(fontSize: 11, color: Colors.white70),
             ),
           ] else if (_reviewSummary != null) ...[
-            const SizedBox(height: 3),
+            const SizedBox(height: 4),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Text(
-                  'W: ${_reviewSummary!.whiteAccuracy.toStringAsFixed(0)}%',
+                  'White: ${_reviewSummary!.whiteAccuracy.toStringAsFixed(0)}%',
                   style: const TextStyle(
-                    fontSize: 9.5,
+                    fontSize: 11.5,
                     fontWeight: FontWeight.bold,
                     color: Colors.white,
                   ),
                 ),
                 Text(
-                  'B: ${_reviewSummary!.blackAccuracy.toStringAsFixed(0)}%',
+                  'Black: ${_reviewSummary!.blackAccuracy.toStringAsFixed(0)}%',
                   style: const TextStyle(
-                    fontSize: 9.5,
+                    fontSize: 11.5,
                     fontWeight: FontWeight.bold,
                     color: Colors.white70,
                   ),
@@ -2466,32 +2626,32 @@ class _SessionScreenState extends State<SessionScreen> {
             ),
           ],
           if (entry != null) ...[
-            const SizedBox(height: 3),
+            const SizedBox(height: 4),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
               decoration: BoxDecoration(
                 color: entry.classification.color.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(5),
+                borderRadius: BorderRadius.circular(6),
               ),
               child: Text(
                 '${entry.classification.symbol} ${entry.explanation}',
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 9.5,
+                  fontSize: 11.5,
                   fontWeight: FontWeight.w600,
                   color: entry.classification.color,
                 ),
               ),
             ),
           ],
-          const Divider(height: 8, color: Colors.white12),
+          const Divider(height: 10, color: Colors.white12),
           Expanded(
             child: _analyzingPosition && _liveAnalysisLines.isEmpty
                 ? const Center(
                     child: SizedBox(
-                      width: 14,
-                      height: 14,
+                      width: 16,
+                      height: 16,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     ),
                   )
@@ -2501,24 +2661,24 @@ class _SessionScreenState extends State<SessionScreen> {
                     itemBuilder: (_, idx) {
                       final line = _liveAnalysisLines[idx];
                       return Padding(
-                        padding: const EdgeInsets.only(bottom: 3),
+                        padding: const EdgeInsets.only(bottom: 4),
                         child: Row(
                           children: [
                             Container(
-                              width: 34,
+                              width: 40,
                               padding: const EdgeInsets.symmetric(
-                                  horizontal: 3, vertical: 1),
+                                  horizontal: 4, vertical: 2),
                               decoration: BoxDecoration(
                                 color: line.scoreWhiteCp >= 0
-                                    ? Colors.white.withValues(alpha: 0.9)
+                                    ? Colors.white.withValues(alpha: 0.92)
                                     : const Color(0xFF0F172A),
-                                borderRadius: BorderRadius.circular(3),
+                                borderRadius: BorderRadius.circular(4),
                               ),
                               child: Text(
                                 line.formattedScore,
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
-                                  fontSize: 9,
+                                  fontSize: 11,
                                   fontWeight: FontWeight.w900,
                                   color: line.scoreWhiteCp >= 0
                                       ? Colors.black
@@ -2526,16 +2686,16 @@ class _SessionScreenState extends State<SessionScreen> {
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 5),
+                            const SizedBox(width: 6),
                             Expanded(
                               child: Text(
                                 line.sanMoves.join(' '),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
-                                  fontSize: 10,
+                                  fontSize: 12,
                                   fontFamily: 'monospace',
-                                  color: Colors.white70,
+                                  color: Colors.white,
                                 ),
                               ),
                             ),
@@ -2553,8 +2713,8 @@ class _SessionScreenState extends State<SessionScreen> {
   /// Bottom Move Scrubber Strip (`|< < 1. e4 e5 2. Nf3 ... > >|`)
   Widget _buildMoveScrubberBar() {
     return Container(
-      height: 28,
-      padding: const EdgeInsets.symmetric(horizontal: 4),
+      height: 34,
+      padding: const EdgeInsets.symmetric(horizontal: 6),
       color: const Color(0xFF0B1120),
       child: Row(
         children: [
@@ -2571,8 +2731,8 @@ class _SessionScreenState extends State<SessionScreen> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 10,
-                        color: Colors.white54,
+                        fontSize: 12,
+                        color: Colors.white70,
                       ),
                     ),
                   )
@@ -2588,14 +2748,14 @@ class _SessionScreenState extends State<SessionScreen> {
                         onTap: () => _jumpToPly(rec.ply),
                         child: Container(
                           margin: const EdgeInsets.symmetric(
-                              horizontal: 2, vertical: 3),
+                              horizontal: 3, vertical: 4),
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 5, vertical: 2),
+                              horizontal: 7, vertical: 3),
                           decoration: BoxDecoration(
                             color: isSelected
                                 ? const Color(0xFF7C3AED)
                                 : const Color(0xFF1E293B),
-                            borderRadius: BorderRadius.circular(5),
+                            borderRadius: BorderRadius.circular(6),
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
@@ -2605,21 +2765,21 @@ class _SessionScreenState extends State<SessionScreen> {
                                     ? '${(rec.ply + 1) ~/ 2}.${rec.san}'
                                     : rec.san,
                                 style: TextStyle(
-                                  fontSize: 10,
+                                  fontSize: 12,
                                   fontWeight: isSelected
                                       ? FontWeight.bold
-                                      : FontWeight.w500,
+                                      : FontWeight.w600,
                                   color: Colors.white,
                                 ),
                               ),
                               if (rev != null &&
                                   rev.classification !=
                                       MoveClassification.good) ...[
-                                const SizedBox(width: 2),
+                                const SizedBox(width: 3),
                                 Text(
                                   rev.classification.symbol,
                                   style: TextStyle(
-                                    fontSize: 9,
+                                    fontSize: 10.5,
                                     fontWeight: FontWeight.w900,
                                     color: rev.classification.color,
                                   ),
@@ -2649,11 +2809,11 @@ class _SessionScreenState extends State<SessionScreen> {
     return GestureDetector(
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 5),
         child: Icon(
           icon,
-          size: 16,
-          color: onTap != null ? Colors.white70 : Colors.white24,
+          size: 20,
+          color: onTap != null ? Colors.white : Colors.white24,
         ),
       ),
     );
@@ -2663,14 +2823,14 @@ class _SessionScreenState extends State<SessionScreen> {
   // 1. MOBILE PORTRAIT LAYOUT (EXACT MATCH TO USER'S LICHESS MOBILE MOCKUP!)
   // ---------------------------------------------------------------------------
   Widget _buildMobilePortraitArena(double totalWidth, double totalHeight) {
-    // Fixed compact chrome: Top metrics (36) + 2 player bars (64) + controls (46) + move strip (28) = 174px
-    const double fixedChrome = 36 + 32 + 32 + 46 + 28 + 12;
+    // Fixed comfortable chrome: Top metrics (40) + 2 player bars (72) + controls (64) + move strip (34) + gaps (10) = 220px
+    const double fixedChrome = 40 + 36 + 36 + 64 + 34 + 10;
     final double availForBoardAndVideos = max(240.0, totalHeight - fixedChrome);
 
-    // Reserve at least ~125px (or 24%) for the side-by-side `op1` | `op2` videos
-    // while keeping the chessboard as large as possible — full edge-to-edge width!
+    // Reserve comfortable height for the side-by-side `op1` | `op2` streaming panels
+    // while keeping the chessboard full edge-to-edge width on phones!
     final double minVideosH =
-        (_showOpponentFeed || _showLocalFeed || _reviewMode) ? 128.0 : 0.0;
+        (_showOpponentFeed || _showLocalFeed || _reviewMode) ? 140.0 : 0.0;
     final double maxBoardH = max(180.0, availForBoardAndVideos - minVideosH);
     final double boardAreaH = min(totalWidth, maxBoardH);
 
@@ -2966,22 +3126,23 @@ class _SessionScreenState extends State<SessionScreen> {
                   ),
                 ),
               ),
-              TextButton(
-                onPressed: _openEngineReview,
-                style: TextButton.styleFrom(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  minimumSize: Size.zero,
-                ),
-                child: Text(
-                  _reviewMode ? 'Reviewing' : 'Analyze',
-                  style: const TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                    color: Color(0xFF06B6D4),
+              if (_isGameOver && _engine.history.isNotEmpty)
+                TextButton(
+                  onPressed: _openEngineReview,
+                  style: TextButton.styleFrom(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    minimumSize: Size.zero,
+                  ),
+                  child: Text(
+                    _reviewMode ? 'Reviewing' : 'Review',
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF06B6D4),
+                    ),
                   ),
                 ),
-              ),
               TextButton(
                 onPressed: _engine.history.isEmpty ? null : _copyPgn,
                 style: TextButton.styleFrom(
@@ -3601,26 +3762,28 @@ class _SessionScreenState extends State<SessionScreen> {
                                 onTap: () => setState(
                                     () => _showLocalFeed = !_showLocalFeed),
                               ),
-                              const Divider(height: 1, color: Colors.white10),
-                              _buildPopoverItem(
-                                icon: Icons.analytics_outlined,
-                                name: _reviewMode
-                                    ? 'Exit Engine Review'
-                                    : 'Engine Review & Lines',
-                                isActive: _reviewMode,
-                                onTap: () {
-                                  setState(() => _showPopover = false);
-                                  if (_reviewMode) {
-                                    setState(() {
-                                      _reviewMode = false;
-                                      _viewingPly = null;
-                                      _syncBoardController(animate: false);
-                                    });
-                                  } else {
-                                    unawaited(_openEngineReview());
-                                  }
-                                },
-                              ),
+                              if (_isGameOver || _reviewMode) ...[
+                                const Divider(height: 1, color: Colors.white10),
+                                _buildPopoverItem(
+                                  icon: Icons.analytics_outlined,
+                                  name: _reviewMode
+                                      ? 'Exit Engine Review'
+                                      : 'Engine Review & Lines',
+                                  isActive: _reviewMode,
+                                  onTap: () {
+                                    setState(() => _showPopover = false);
+                                    if (_reviewMode) {
+                                      setState(() {
+                                        _reviewMode = false;
+                                        _viewingPly = null;
+                                        _syncBoardController(animate: false);
+                                      });
+                                    } else {
+                                      unawaited(_openEngineReview());
+                                    }
+                                  },
+                                ),
+                              ],
                               const Divider(height: 1, color: Colors.white10),
                               _buildPopoverItem(
                                 icon: Icons.psychology_outlined,

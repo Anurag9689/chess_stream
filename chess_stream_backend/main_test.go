@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -431,8 +432,9 @@ func TestDashboardListForceP2PAndLiveKit10MinCapAndReconnect(t *testing.T) {
 	host2 := obtainPoWToken(t, h, "50.0.0.2")
 	joiner := obtainPoWToken(t, h, "50.0.0.3")
 
-	// Public Force-P2P room gets an auto-generated nice unique session name
+	// Public Force-P2P room gets an auto-generated nice unique session name (any client-supplied name is ignored!)
 	c1 := doReq(t, h, http.MethodPost, "/api/session/create", host1, "https://chess.feignbird.live", "50.0.0.1", map[string]any{
+		"session_name":      "BadCustomNameShouldBeIgnored",
 		"game_minutes":      5,
 		"increment_seconds": 3,
 		"force_p2p":         true,
@@ -445,7 +447,7 @@ func TestDashboardListForceP2PAndLiveKit10MinCapAndReconnect(t *testing.T) {
 	_ = json.Unmarshal(c1.Body.Bytes(), &b1)
 	room1 := b1["room_id"].(string)
 	name1, _ := b1["session_name"].(string)
-	if name1 == "" || b1["force_p2p"] != true || b1["livekit_available"] != false {
+	if name1 == "" || name1 == "BadCustomNameShouldBeIgnored" || b1["force_p2p"] != true || b1["livekit_available"] != false {
 		t.Fatalf("unexpected force_p2p room payload: %+v", b1)
 	}
 
@@ -534,5 +536,219 @@ func TestDashboardListForceP2PAndLiveKit10MinCapAndReconnect(t *testing.T) {
 	})
 	if fbExpired.Code != http.StatusGone {
 		t.Fatalf("expected 410 Gone when 10-min LiveKit window elapsed, got %d (%s)", fbExpired.Code, fbExpired.Body.String())
+	}
+
+	// Verify live_matches & exact players_online (2 live in room1 + 1 waiting in private c2 = 3!)
+	liveRec := doReq(t, h, http.MethodGet, "/api/session/list", joiner, "https://chess.feignbird.live", "50.0.0.3", nil)
+	var liveBody struct {
+		LiveMatches []map[string]any `json:"live_matches"`
+		Stats       map[string]any   `json:"stats"`
+	}
+	_ = json.Unmarshal(liveRec.Body.Bytes(), &liveBody)
+	if len(liveBody.LiveMatches) != 1 || int(liveBody.Stats["players_online"].(float64)) != 3 {
+		t.Fatalf("expected 1 live match & 3 online players, got live=%d stats=%+v", len(liveBody.LiveMatches), liveBody.Stats)
+	}
+
+	// Host explicitly clicks Leave -> Joiner is IMMEDIATELY promoted to Host & room re-opens for Find Session!
+	_ = jWS2.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_ = jWS2.ReadJSON(&m) // drain initial peer_ready from jWS2 reconnect
+	if err := hWS.WriteJSON(map[string]any{"type": "leave"}); err != nil {
+		t.Fatalf("host leave write failed: %v", err)
+	}
+	m = nil
+	_ = jWS2.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := jWS2.ReadJSON(&m); err != nil || m["type"] != "promoted_to_host" {
+		t.Fatalf("expected joiner to receive promoted_to_host, got %+v err=%v", m, err)
+	}
+
+	// 3rd player calls find_random -> immediately matches the newly promoted host!
+	third := obtainPoWToken(t, h, "50.0.0.4")
+	findRec := doReq(t, h, http.MethodPost, "/api/session/find_random", third, "https://chess.feignbird.live", "50.0.0.4", nil)
+	var findBody map[string]any
+	_ = json.Unmarshal(findRec.Body.Bytes(), &findBody)
+	if findBody["found"] != true || findBody["room_id"] != room1 {
+		t.Fatalf("expected 3rd player to match promoted host's room %s, got %+v", room1, findBody)
+	}
+}
+
+func TestSpectatorRelayMax3Cap(t *testing.T) {
+	cfg := newTestConfig("")
+	cfg.MaxSpectatorsPerRoom = 3
+	srv := NewServer(cfg)
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	h := srv.Router()
+
+	hostTok := obtainPoWToken(t, h, "60.0.0.1")
+	joinerTok := obtainPoWToken(t, h, "60.0.0.2")
+
+	cRec := doReq(t, h, http.MethodPost, "/api/session/create", hostTok, "https://chess.feignbird.live", "60.0.0.1", map[string]any{
+		"game_minutes": 10,
+	})
+	var cBody map[string]any
+	_ = json.Unmarshal(cRec.Body.Bytes(), &cBody)
+	roomID := cBody["room_id"].(string)
+
+	_ = doReq(t, h, http.MethodPost, "/api/session/join", joinerTok, "https://chess.feignbird.live", "60.0.0.2", map[string]string{
+		"room_id": roomID,
+	})
+
+	hdr := http.Header{"Origin": []string{"https://chess.feignbird.live"}}
+	hWS, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/signal?room_id="+roomID+"&role=host&token="+hostTok, hdr)
+	if err != nil {
+		t.Fatalf("host dial: %v", err)
+	}
+	defer hWS.Close()
+	jWS, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/signal?room_id="+roomID+"&role=joiner&token="+joinerTok, hdr)
+	if err != nil {
+		t.Fatalf("joiner dial: %v", err)
+	}
+	defer jWS.Close()
+
+	// Drain initial peer_joined / peer_ready
+	var tmp map[string]any
+	_ = hWS.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = hWS.ReadJSON(&tmp)
+	_ = jWS.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = jWS.ReadJSON(&tmp)
+
+	// Connect 3 spectators -> all 3 succeed!
+	specs := make([]*websocket.Conn, 0, 3)
+	for i := 1; i <= 3; i++ {
+		st := obtainPoWToken(t, h, "60.0.1."+strconv.Itoa(i))
+		sws, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/spectate?room_id="+roomID+"&token="+st, hdr)
+		if err != nil {
+			t.Fatalf("spectator %d dial failed: %v", i, err)
+		}
+		defer sws.Close()
+		var welcome map[string]any
+		_ = sws.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := sws.ReadJSON(&welcome); err != nil || welcome["type"] != "spectator_welcome" {
+			t.Fatalf("spectator %d expected welcome, got %+v err=%v", i, welcome, err)
+		}
+		specs = append(specs, sws)
+	}
+
+	// 4th spectator MUST be rejected with 409 Conflict (max 3!)
+	s4 := obtainPoWToken(t, h, "60.0.1.4")
+	if _, resp, err := websocket.DefaultDialer.Dial(wsBase+"/ws/spectate?room_id="+roomID+"&token="+s4, hdr); err == nil {
+		t.Fatalf("expected 4th spectator to be rejected")
+	} else if resp == nil || resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for 4th spectator, got resp=%v err=%v", resp, err)
+	}
+
+	// Host publishes lightweight spectator_state -> spectator 3 receives it immediately!
+	if err := hWS.WriteJSON(map[string]any{
+		"type":        "spectator_state",
+		"uci_history": []string{"e2e4", "e7e5"},
+		"white_ms":    595000,
+		"black_ms":    592000,
+	}); err != nil {
+		t.Fatalf("write spectator_state failed: %v", err)
+	}
+
+	// Drain any spectator_count notices until spectator_state arrives on spec[2]
+	gotState := false
+	_ = specs[2].SetReadDeadline(time.Now().Add(3 * time.Second))
+	for attempt := 0; attempt < 5; attempt++ {
+		var msg map[string]any
+		if err := specs[2].ReadJSON(&msg); err != nil {
+			t.Fatalf("spec read err: %v", err)
+		}
+		if msg["type"] == "spectator_state" {
+			gotState = true
+			break
+		}
+	}
+	if !gotState {
+		t.Fatalf("spectator did not receive broadcasted spectator_state")
+	}
+}
+
+func TestSpectatorHighScaleGlobalCapAndLeaveCleanup(t *testing.T) {
+	cfg := newTestConfig("")
+	cfg.MaxSpectatorsPerRoom = 25
+	cfg.MaxTotalSpectators = 20
+	cfg.JoinRateLimit = 200
+	cfg.AuthRateLimit = 200
+	srv := NewServer(cfg)
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	h := srv.Router()
+
+	hostTok := obtainPoWToken(t, h, "70.0.0.1")
+	joinTok := obtainPoWToken(t, h, "70.0.0.2")
+
+	cRec := doReq(t, h, http.MethodPost, "/api/session/create", hostTok, "https://chess.feignbird.live", "70.0.0.1", map[string]any{"game_minutes": 10})
+	var cBody map[string]any
+	_ = json.Unmarshal(cRec.Body.Bytes(), &cBody)
+	roomID := cBody["room_id"].(string)
+	_ = doReq(t, h, http.MethodPost, "/api/session/join", joinTok, "https://chess.feignbird.live", "70.0.0.2", map[string]string{"room_id": roomID})
+
+	hdr := http.Header{"Origin": []string{"https://chess.feignbird.live"}}
+	hWS, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/signal?room_id="+roomID+"&role=host&token="+hostTok, hdr)
+	if err != nil {
+		t.Fatalf("host dial: %v", err)
+	}
+	defer hWS.Close()
+	jWS, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/signal?room_id="+roomID+"&role=joiner&token="+joinTok, hdr)
+	if err != nil {
+		t.Fatalf("joiner dial: %v", err)
+	}
+	defer jWS.Close()
+
+	var tmp map[string]any
+	_ = hWS.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = hWS.ReadJSON(&tmp)
+	_ = jWS.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = jWS.ReadJSON(&tmp)
+
+	// Connect 20 spectators -> hits global MaxTotalSpectators=20 cleanly
+	specs := make([]*websocket.Conn, 0, 20)
+	for i := 0; i < 20; i++ {
+		st := obtainPoWToken(t, h, fmt.Sprintf("70.1.0.%d", i+1))
+		sws, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/spectate?room_id="+roomID+"&token="+st, hdr)
+		if err != nil {
+			t.Fatalf("spectator %d dial failed: %v", i+1, err)
+		}
+		defer sws.Close()
+		var welcome map[string]any
+		_ = sws.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := sws.ReadJSON(&welcome); err != nil || welcome["type"] != "spectator_welcome" {
+			t.Fatalf("spectator %d welcome err=%v msg=%+v", i+1, err, welcome)
+		}
+		specs = append(specs, sws)
+	}
+
+	// 21st spectator hits global cap -> 503 Service Unavailable
+	s21 := obtainPoWToken(t, h, "70.1.0.99")
+	if _, resp, err := websocket.DefaultDialer.Dial(wsBase+"/ws/spectate?room_id="+roomID+"&token="+s21, hdr); err == nil {
+		t.Fatalf("expected 21st spectator to hit global cap")
+	} else if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for global spectator cap, got resp=%v err=%v", resp, err)
+	}
+
+	// Host explicitly clicks Leave -> joiner promoted to host AND all spectators receive match_ended!
+	if err := hWS.WriteJSON(map[string]any{"type": "leave"}); err != nil {
+		t.Fatalf("write leave: %v", err)
+	}
+	_ = hWS.Close()
+
+	gotEnded := false
+	_ = specs[0].SetReadDeadline(time.Now().Add(2 * time.Second))
+	for attempt := 0; attempt < 25; attempt++ {
+		var msg map[string]any
+		if err := specs[0].ReadJSON(&msg); err != nil {
+			break
+		}
+		if msg["type"] == "match_ended" {
+			gotEnded = true
+			break
+		}
+	}
+	if !gotEnded {
+		t.Fatalf("expected spectator to receive match_ended when player explicitly left")
 	}
 }

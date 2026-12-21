@@ -1,11 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
 import '../services/auth_service.dart';
 import '../services/board_preferences.dart';
+import '../widgets/app_toast.dart';
 import 'entry_screen_1.dart';
 import 'session_screen.dart';
 
@@ -17,20 +17,6 @@ class CreateSessionScreen extends StatefulWidget {
 }
 
 class _CreateSessionScreenState extends State<CreateSessionScreen> {
-  static const _adjectives = [
-    'Velvet', 'Crimson', 'Golden', 'Silver', 'Midnight', 'Emerald',
-    'Royal', 'Cobalt', 'Amber', 'Aurora', 'Stellar', 'Noble', 'Swift',
-    'Radiant', 'Arctic', 'Cosmic', 'Sapphire', 'Ivory',
-  ];
-  static const _nouns = [
-    'Knight', 'Gambit', 'Rook', 'Queen', 'Bishop', 'Citadel',
-    'Crown', 'Castle', 'Endgame', 'Vanguard', 'Arena', 'Duel',
-    'Tactic', 'Beacon', 'Fortress',
-  ];
-
-  final TextEditingController _nameController = TextEditingController();
-  final Random _rng = Random();
-
   int _minutes = 10;
   int _incrementSeconds = 0;
   bool _startMuted = false;
@@ -43,7 +29,6 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
   @override
   void initState() {
     super.initState();
-    _rerollName();
     unawaited(_loadDefaultForceP2P());
   }
 
@@ -51,19 +36,6 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
     final prefs = await BoardPreferences.load();
     if (!mounted) return;
     setState(() => _forceP2P = prefs.defaultForceP2P);
-  }
-
-  void _rerollName() {
-    final adj = _adjectives[_rng.nextInt(_adjectives.length)];
-    final noun = _nouns[_rng.nextInt(_nouns.length)];
-    final num = 10 + _rng.nextInt(90);
-    _nameController.text = '$adj $noun #$num';
-  }
-
-  @override
-  void dispose() {
-    _nameController.dispose();
-    super.dispose();
   }
 
   Future<void> _createSession() async {
@@ -79,7 +51,6 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
         Uri.parse('$backendUrl/api/session/create'),
         headers: headers,
         body: jsonEncode({
-          'session_name': _nameController.text.trim(),
           'game_minutes': _minutes,
           'increment_seconds': _incrementSeconds,
           'start_muted': _startMuted,
@@ -146,13 +117,7 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
   }
 
   void _showErrorSnackBar(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-        backgroundColor: Colors.redAccent,
-        duration: const Duration(seconds: 3),
-      ),
-    );
+    AppToast.showError(context, message);
   }
 
   void _applyPreset(int mins, int inc) {
@@ -228,84 +193,53 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
                                 ),
                               ),
                               const SizedBox(width: 12),
-                              const Text(
-                                'Host Chess Session',
-                                style: TextStyle(
-                                  fontSize: 22,
-                                  fontWeight: FontWeight.w900,
-                                  color: Colors.white,
+                              const Expanded(
+                                child: Text(
+                                  'Host Chess Session',
+                                  style: TextStyle(
+                                    fontSize: 22,
+                                    fontWeight: FontWeight.w900,
+                                    color: Colors.white,
+                                  ),
                                 ),
                               ),
                             ],
                           ),
-                          const SizedBox(height: 18),
+                          const SizedBox(height: 14),
 
-                          // Hosted Table Name
-                          const Text(
-                            'HOSTED TABLE NAME (SHOWN ON DASHBOARD)',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: Color(0xFF94A3B8),
-                              letterSpacing: 0.6,
+                          // Info banner explaining auto-generated safe room name
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 9,
                             ),
-                          ),
-                          const SizedBox(height: 6),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: TextField(
-                                  controller: _nameController,
-                                  maxLength: 32,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w700,
-                                    fontSize: 15,
-                                  ),
-                                  decoration: InputDecoration(
-                                    counterText: '',
-                                    hintText: 'e.g. Velvet Knight #42',
-                                    hintStyle: const TextStyle(
-                                      color: Colors.white30,
-                                    ),
-                                    filled: true,
-                                    fillColor: const Color(0xFF1E293B),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 14,
-                                      vertical: 12,
-                                    ),
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(12),
-                                      borderSide: const BorderSide(
-                                        color: Color(0xFF334155),
-                                      ),
-                                    ),
-                                    enabledBorder: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(12),
-                                      borderSide: const BorderSide(
-                                        color: Color(0xFF334155),
-                                      ),
-                                    ),
-                                  ),
-                                ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF1E293B),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: const Color(0xFF06B6D4)
+                                    .withValues(alpha: 0.35),
                               ),
-                              const SizedBox(width: 8),
-                              IconButton.filled(
-                                tooltip: 'Generate new nice table name',
-                                style: IconButton.styleFrom(
-                                  backgroundColor: const Color(0xFF1E293B),
-                                  side: const BorderSide(
-                                    color: Color(0xFF334155),
-                                  ),
-                                  padding: const EdgeInsets.all(12),
-                                ),
-                                icon: const Icon(
-                                  Icons.casino_outlined,
+                            ),
+                            child: const Row(
+                              children: [
+                                Icon(
+                                  Icons.auto_awesome,
+                                  size: 16,
                                   color: Color(0xFF06B6D4),
                                 ),
-                                onPressed: () => setState(_rerollName),
-                              ),
-                            ],
+                                SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    'Your table gets a unique, friendly name automatically on the Hosted Sessions Dashboard.',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: Colors.white70,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
 
                           const SizedBox(height: 18),
@@ -434,17 +368,17 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
                                   title: const Text(
                                     'Force Direct P2P Only (24h Free)',
                                     style: TextStyle(
-                                      fontSize: 13,
+                                      fontSize: 14,
                                       fontWeight: FontWeight.bold,
                                       color: Colors.white,
                                     ),
                                   ),
                                   subtitle: Text(
                                     _forceP2P
-                                        ? 'Locked to Direct P2P — free 24-hour sessions, never burns LiveKit quota.'
+                                        ? 'Locked to Direct P2P — free 24-hour sessions, never uses LiveKit.'
                                         : 'Hybrid: tries free 24h P2P first; falls back to 10-min LiveKit relay only if firewall blocks.',
                                     style: const TextStyle(
-                                      fontSize: 11,
+                                      fontSize: 12,
                                       color: Color(0xFF94A3B8),
                                     ),
                                   ),
@@ -459,7 +393,7 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
                                   title: const Text(
                                     'Private Room (Code Only)',
                                     style: TextStyle(
-                                      fontSize: 13,
+                                      fontSize: 14,
                                       fontWeight: FontWeight.bold,
                                       color: Colors.white,
                                     ),
@@ -469,7 +403,7 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
                                         ? 'Hidden from Public Dashboard — only friends with your code can join.'
                                         : 'Listed publicly on the Hosted Sessions Dashboard & Quick Match.',
                                     style: const TextStyle(
-                                      fontSize: 11,
+                                      fontSize: 12,
                                       color: Color(0xFF94A3B8),
                                     ),
                                   ),
@@ -564,7 +498,7 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
       borderRadius: BorderRadius.circular(10),
       onTap: () => _applyPreset(mins, inc),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
         decoration: BoxDecoration(
           color: selected
               ? const Color(0xFF7C3AED).withValues(alpha: 0.3)
@@ -578,7 +512,7 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
         child: Text(
           label,
           style: TextStyle(
-            fontSize: 12,
+            fontSize: 13,
             fontWeight: selected ? FontWeight.bold : FontWeight.w500,
             color: selected ? Colors.white : Colors.white70,
           ),
@@ -601,8 +535,8 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
         children: [
           AnimatedContainer(
             duration: const Duration(milliseconds: 220),
-            width: 60,
-            height: 60,
+            width: 62,
+            height: 62,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               color: isActive ? color.withValues(alpha: 0.2) : Colors.transparent,
@@ -613,7 +547,7 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
             ),
             child: Icon(
               icon,
-              size: 26,
+              size: 28,
               color: isActive ? color : Colors.white70,
             ),
           ),
@@ -621,7 +555,7 @@ class _CreateSessionScreenState extends State<CreateSessionScreen> {
           Text(
             label,
             style: TextStyle(
-              fontSize: 11,
+              fontSize: 12,
               fontWeight: FontWeight.bold,
               color: isActive ? color : Colors.white70,
             ),

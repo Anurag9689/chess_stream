@@ -30,9 +30,10 @@ enum TransportMode {
 ///      (server-enforced + live client countdown) to protect free-tier quotas.
 class MatchTransport {
   static const int defaultLiveKitMaxSeconds = 600; // 10 minutes
+  static const int defaultDisconnectGraceSeconds = 50; // Max 50s pause wait
 
   final String roomId;
-  final bool isHost;
+  bool isHost;
   final bool livekitAvailable;
   final VoidCallback onStateChanged;
   final ValueChanged<Map<String, dynamic>> onDataReceived;
@@ -43,13 +44,20 @@ class MatchTransport {
   final VoidCallback? onOpponentResumed;
   final VoidCallback? onPeerReady;
   final VoidCallback? onLiveKitExpired;
+  final ValueChanged<String?>? onPromotedToHost;
+  final VoidCallback? onDisconnectTimeout;
+  final ValueChanged<int>? onSpectatorCountChanged;
+  final VoidCallback? onSpectatorSyncRequested;
 
   TransportMode mode = TransportMode.waitingForPeer;
+  int spectatorCount = 0;
+  int maxSpectators = 50;
   bool forceP2P;
   int livekitMaxSeconds;
   bool isReady = false;
   bool opponentConnected = false;
   bool opponentTemporarilyDisconnected = false;
+  bool disconnectTimedOut = false;
   bool opponentEverJoined = false;
   bool livekitQuotaExhausted = false;
   bool cameraOn = true;
@@ -57,6 +65,10 @@ class MatchTransport {
   bool opponentAudioMuted = false;
   String? fatalError;
   String? pauseReason;
+
+  // Bounded 50-second pause grace countdown
+  int disconnectRemainingSeconds = 0;
+  Timer? _disconnectGraceTimer;
 
   // LiveKit 10-minute cap state
   int? _livekitExpiresAtMs;
@@ -124,6 +136,10 @@ class MatchTransport {
     this.onOpponentResumed,
     this.onPeerReady,
     this.onLiveKitExpired,
+    this.onPromotedToHost,
+    this.onDisconnectTimeout,
+    this.onSpectatorCountChanged,
+    this.onSpectatorSyncRequested,
   }) {
     cameraOn = !startCameraOff;
     micMuted = startMuted;
@@ -609,11 +625,13 @@ class MatchTransport {
     if (_p2pIceConnected && _p2pDataOpen) {
       _p2pWatchdog?.cancel();
       _p2pRetryTimer?.cancel();
+      _cancelDisconnectGraceTimer();
       final wasPaused = opponentTemporarilyDisconnected;
       final becameDirect = mode != TransportMode.p2pDirect;
 
       opponentConnected = true;
       opponentTemporarilyDisconnected = false;
+      disconnectTimedOut = false;
       pauseReason = null;
       opponentEverJoined = true;
       mode = TransportMode.p2pDirect;
@@ -632,8 +650,51 @@ class MatchTransport {
     }
   }
 
-  void _markTemporarilyPaused(String reason) {
-    if (_disposed) return;
+  void _cancelDisconnectGraceTimer() {
+    _disconnectGraceTimer?.cancel();
+    _disconnectGraceTimer = null;
+    disconnectRemainingSeconds = 0;
+  }
+
+  void _startDisconnectGraceTimer({int seconds = defaultDisconnectGraceSeconds}) {
+    if (_disconnectGraceTimer != null) return;
+    disconnectRemainingSeconds = seconds;
+    _disconnectGraceTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      if (_disposed || !opponentTemporarilyDisconnected) {
+        _cancelDisconnectGraceTimer();
+        return;
+      }
+      disconnectRemainingSeconds = max(0, disconnectRemainingSeconds - 1);
+      if (disconnectRemainingSeconds <= 0) {
+        _cancelDisconnectGraceTimer();
+        unawaited(_handleDisconnectGraceExpired());
+        return;
+      }
+      _notify();
+    });
+  }
+
+  Future<void> _handleDisconnectGraceExpired() async {
+    if (_disposed || opponentConnected) return;
+    _p2pWatchdog?.cancel();
+    _p2pRetryTimer?.cancel();
+    _livekitLimitTimer?.cancel();
+    opponentTemporarilyDisconnected = false;
+    disconnectTimedOut = true;
+    pauseReason = null;
+    if (_lkRoom != null) {
+      await _teardownLiveKit();
+    }
+    await _disposePeerConnectionOnly();
+    onDisconnectTimeout?.call();
+    _notify();
+  }
+
+  void _markTemporarilyPaused(
+    String reason, {
+    int graceSeconds = defaultDisconnectGraceSeconds,
+  }) {
+    if (_disposed || disconnectTimedOut) return;
     final alreadyPaused = opponentTemporarilyDisconnected;
     opponentConnected = false;
     opponentTemporarilyDisconnected = true;
@@ -642,6 +703,7 @@ class MatchTransport {
         mode != TransportMode.switchingToLiveKit) {
       mode = TransportMode.reconnectingP2P;
     }
+    _startDisconnectGraceTimer(seconds: graceSeconds);
     if (!alreadyPaused) {
       onOpponentPaused?.call(reason);
     }
@@ -652,12 +714,73 @@ class MatchTransport {
     if (_disposed) return;
     _p2pWatchdog?.cancel();
     _p2pRetryTimer?.cancel();
+    _cancelDisconnectGraceTimer();
     opponentConnected = false;
     opponentTemporarilyDisconnected = false;
     pauseReason = null;
     _clearRemoteMedia();
     onOpponentLeft();
     _notify();
+  }
+
+  /// Transitions this client into waiting Host mode (keeping local camera/mic
+  /// and signaling WebSocket alive) so the next stranger can connect seamlessly!
+  Future<void> _becomeWaitingHost({String? newHostColor}) async {
+    if (_disposed) return;
+    _p2pWatchdog?.cancel();
+    _p2pRetryTimer?.cancel();
+    _livekitLimitTimer?.cancel();
+    _cancelDisconnectGraceTimer();
+    _fallbackStarted = false;
+    _iceRestartAttempts = 0;
+
+    if (_lkRoom != null) {
+      await _teardownLiveKit();
+    }
+    if (_localStream == null && (cameraOn || !micMuted)) {
+      await _initLocalP2PMedia();
+    }
+
+    isHost = true;
+    opponentConnected = false;
+    opponentTemporarilyDisconnected = false;
+    disconnectTimedOut = false;
+    opponentEverJoined = false;
+    pauseReason = null;
+    mode = TransportMode.waitingForPeer;
+
+    await _createPeerConnection();
+    if (_signalChannel == null) {
+      try {
+        await _connectSignaling();
+      } catch (_) {
+        _scheduleSignalReconnect();
+      }
+    }
+    onPromotedToHost?.call(newHostColor);
+    _notify();
+  }
+
+  /// Explicitly asks the backend to promote us to Host and re-open the room on
+  /// the public Dashboard / Find Session (used after an unexpected 50s disconnect timeout).
+  Future<bool> reopenAsHost() async {
+    if (_disposed) return false;
+    try {
+      final headers = await AuthService.authHeaders();
+      final resp = await http
+          .post(
+            Uri.parse('${AppConfig.backendUrl}/api/session/reopen'),
+            headers: headers,
+            body: jsonEncode({'room_id': roomId}),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200) return false;
+      final data = jsonDecode(resp.body) as Map<String, dynamic>;
+      await _becomeWaitingHost(newHostColor: data['color'] as String?);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<void> _attemptP2PRecovery(String reason) async {
@@ -900,13 +1023,29 @@ class MatchTransport {
           );
           unawaited(retryDirectP2P());
         }
+      } else if (type == 'spectator_count') {
+        final cnt = (decoded['count'] as num?)?.toInt() ?? 0;
+        final maxS = (decoded['max_spectators'] as num?)?.toInt();
+        spectatorCount = cnt;
+        if (maxS != null && maxS > 0) {
+          maxSpectators = maxS;
+        }
+        onSpectatorCountChanged?.call(cnt);
+        _notify();
+      } else if (type == 'spectator_sync_request') {
+        onSpectatorSyncRequested?.call();
+      } else if (type == 'promoted_to_host') {
+        await _becomeWaitingHost(newHostColor: decoded['color'] as String?);
       } else if (type == 'peer_disconnected') {
+        final grace = (decoded['grace_seconds'] as num?)?.toInt() ??
+            defaultDisconnectGraceSeconds;
         // Recoverable drop: ONLY pause if our direct P2P data/media channel
         // is also disconnected! (If P2P is still alive, ignore WS hiccup!)
         if (mode != TransportMode.livekitCloud &&
             !(_p2pIceConnected && _p2pDataOpen)) {
           _markTemporarilyPaused(
-            'Opponent lost connection — game paused while waiting to reconnect...',
+            'Opponent disconnected — waiting for reconnect...',
+            graceSeconds: grace,
           );
         }
       } else if (type == 'peer_left') {
@@ -1087,9 +1226,11 @@ class MatchTransport {
       _lkListener = _lkRoom!.createListener();
       _lkListener!
         ..on<lk.ParticipantConnectedEvent>((_) {
+          _cancelDisconnectGraceTimer();
           final wasPaused = opponentTemporarilyDisconnected;
           opponentConnected = true;
           opponentTemporarilyDisconnected = false;
+          disconnectTimedOut = false;
           pauseReason = null;
           opponentEverJoined = true;
           unawaited(_flushPendingOutbound());
@@ -1098,9 +1239,11 @@ class MatchTransport {
           _notify();
         })
         ..on<lk.TrackSubscribedEvent>((event) {
+          _cancelDisconnectGraceTimer();
           final wasPaused = opponentTemporarilyDisconnected;
           opponentConnected = true;
           opponentTemporarilyDisconnected = false;
+          disconnectTimedOut = false;
           pauseReason = null;
           opponentEverJoined = true;
           if (event.track is lk.RemoteVideoTrack) {
@@ -1277,6 +1420,17 @@ class MatchTransport {
     return sent;
   }
 
+  /// Forwards a tiny read-only board/clock snapshot over `/ws/signal` ONLY when
+  /// 1..3 spectators are actively watching (100% no-op when spectatorCount == 0!).
+  void publishSpectatorState(Map<String, dynamic> state, {bool force = false}) {
+    if (_disposed) return;
+    if (!force && spectatorCount <= 0) return;
+    _sendSignal({
+      'type': 'spectator_state',
+      ...state,
+    });
+  }
+
   /// Sends an explicit intentional leave signal before disposing so the opponent
   /// knows you left voluntarily (rather than suffering a temporary network drop).
   Future<void> leaveGracefully() async {
@@ -1432,6 +1586,7 @@ class MatchTransport {
     _p2pWatchdog?.cancel();
     _p2pRetryTimer?.cancel();
     _livekitLimitTimer?.cancel();
+    _cancelDisconnectGraceTimer();
     _signalPingTimer?.cancel();
     _signalReconnectTimer?.cancel();
     await _signalSub?.cancel();

@@ -4,6 +4,52 @@ import 'package:dartchess/dartchess.dart';
 import 'package:flutter/material.dart';
 import 'chess_game_engine.dart';
 
+/// 3-Star Bot Assistance Mode controlling hints, messages, and emoji mood tells.
+enum BotAssistMode {
+  oneStar(
+    stars: 1,
+    shortLabel: '1★ Guided',
+    description: 'Full coach: reactive emojis + bot messages + Hint button',
+    allowEmojiMood: true,
+    allowMessages: true,
+    allowHints: true,
+  ),
+  twoStars(
+    stars: 2,
+    shortLabel: '2★ Emote Only',
+    description: 'Reactive emoji moods only — no messages, no hints',
+    allowEmojiMood: true,
+    allowMessages: false,
+    allowHints: false,
+  ),
+  threeStars(
+    stars: 3,
+    shortLabel: '3★ Pure Mode',
+    description: 'Poker face — no emoji changes, no messages, no hints',
+    allowEmojiMood: false,
+    allowMessages: false,
+    allowHints: false,
+  );
+
+  final int stars;
+  final String shortLabel;
+  final String description;
+  final bool allowEmojiMood;
+  final bool allowMessages;
+  final bool allowHints;
+
+  const BotAssistMode({
+    required this.stars,
+    required this.shortLabel,
+    required this.description,
+    required this.allowEmojiMood,
+    required this.allowMessages,
+    required this.allowHints,
+  });
+
+  String get starIcons => '★' * stars;
+}
+
 /// Selectable Bot personality & rating tier (600 → 2100 Elo).
 class BotProfile {
   final String id;

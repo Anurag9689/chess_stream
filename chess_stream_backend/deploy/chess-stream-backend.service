@@ -18,8 +18,8 @@ TimeoutStopSec=10
 # Strict resource isolation so traffic spikes cannot affect co-hosted services
 MemoryMax=128M
 CPUQuota=50%
-TasksMax=64
-LimitNOFILE=4096
+TasksMax=128
+LimitNOFILE=8192
 
 # Hardened OS sandboxing (cannot read /etc/quizzer, /var/lib/quizzer, or /home)
 NoNewPrivileges=true

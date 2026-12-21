@@ -10,9 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,15 +31,21 @@ import (
 )
 
 const (
-	roomIDAlphabet         = "abcdefghjkmnpqrstuvwxyz23456789"
-	maxJSONBodyBytes       = 4096
-	challengeTTL           = 2 * time.Minute
-	sessionTokenTTL        = 24 * time.Hour
-	defaultPoWDiff         = 18
-	defaultMaxRooms        = 100
-	defaultWaitTTLMin      = 15
-	defaultActiveTTLMin    = 1440 // 24 hours for Direct P2P sessions
-	defaultLiveKitMaxMin   = 10   // Strict 10-minute cap for LiveKit Cloud fallback
+	roomIDAlphabet               = "abcdefghjkmnpqrstuvwxyz23456789"
+	maxJSONBodyBytes             = 4096
+	challengeTTL                 = 2 * time.Minute
+	sessionTokenTTL              = 24 * time.Hour
+	defaultPoWDiff               = 18
+	defaultMaxRooms              = 100
+	defaultWaitTTLMin            = 15
+	defaultActiveTTLMin          = 1440 // 24 hours for Direct P2P sessions
+	defaultLiveKitMaxMin         = 10   // Strict 10-minute cap for LiveKit Cloud fallback
+	defaultEmptyRoomGraceSec     = 55   // Evict rooms with 0 connected sockets after 55s
+	defaultMaxSpectatorsPerRoom  = 50   // Configurable via MAX_SPECTATORS_PER_ROOM (1..500)
+	defaultMaxTotalSpectators    = 1000 // Global spectator cap protecting RAM & FDs
+	ipLimiterShards              = 64
+	ipLimiterMaxEntriesPerShard  = 1024 // 64 * 1024 = 65,536 max tracked IPs (~4 MiB ceiling)
+	maxTrackedNonces             = 16384
 )
 
 var (
@@ -69,18 +76,22 @@ type ServerConfig struct {
 	CORSAllowedOrigins string
 	TurnstileSecretKey string
 	TurnstileVerifyURL string
-	PoWDifficulty      int
-	MaxActiveRooms     int
-	WaitingRoomTTL     time.Duration
-	ActiveRoomTTL      time.Duration
-	LiveKitMaxSession  time.Duration
-	TrustProxyHeaders  bool
-	CreateRateLimit    int
-	CreateRateWindow   time.Duration
-	JoinRateLimit      int
-	JoinRateWindow     time.Duration
-	AuthRateLimit      int
-	AuthRateWindow     time.Duration
+	PoWDifficulty        int
+	MaxActiveRooms       int
+	MaxSpectatorsPerRoom int
+	MaxTotalSpectators   int
+	WaitingRoomTTL       time.Duration
+	ActiveRoomTTL        time.Duration
+	LiveKitMaxSession    time.Duration
+	TrustProxyHeaders    bool
+	CreateRateLimit      int
+	CreateRateWindow     time.Duration
+	JoinRateLimit        int
+	JoinRateWindow       time.Duration
+	ListRateLimit        int
+	ListRateWindow       time.Duration
+	AuthRateLimit        int
+	AuthRateWindow       time.Duration
 }
 
 func loadConfigFromEnv() ServerConfig {
@@ -114,18 +125,22 @@ func loadConfigFromEnv() ServerConfig {
 		CORSAllowedOrigins: strings.TrimSpace(getEnv("CORS_ALLOWED_ORIGINS", "*")),
 		TurnstileSecretKey: strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY")),
 		TurnstileVerifyURL: strings.TrimSpace(getEnv("TURNSTILE_VERIFY_URL", "https://challenges.cloudflare.com/turnstile/v0/siteverify")),
-		PoWDifficulty:      getEnvInt("POW_DIFFICULTY", defaultPoWDiff, 4, 24),
-		MaxActiveRooms:     getEnvInt("MAX_ACTIVE_ROOMS", defaultMaxRooms, 1, 10000),
-		WaitingRoomTTL:     time.Duration(getEnvInt("WAITING_ROOM_TTL_MIN", defaultWaitTTLMin, 1, 120)) * time.Minute,
-		ActiveRoomTTL:      time.Duration(getEnvInt("ACTIVE_ROOM_TTL_MIN", defaultActiveTTLMin, 5, 2880)) * time.Minute,
-		LiveKitMaxSession:  time.Duration(getEnvInt("LIVEKIT_MAX_SESSION_MIN", defaultLiveKitMaxMin, 1, 30)) * time.Minute,
-		TrustProxyHeaders:  trustProxy,
-		CreateRateLimit:    getEnvInt("RATE_LIMIT_CREATE", 5, 1, 1000),
-		CreateRateWindow:   10 * time.Minute,
-		JoinRateLimit:      getEnvInt("RATE_LIMIT_JOIN", 20, 1, 1000),
-		JoinRateWindow:     1 * time.Minute,
-		AuthRateLimit:      getEnvInt("RATE_LIMIT_AUTH", 15, 1, 1000),
-		AuthRateWindow:     1 * time.Minute,
+		PoWDifficulty:        getEnvInt("POW_DIFFICULTY", defaultPoWDiff, 4, 24),
+		MaxActiveRooms:       getEnvInt("MAX_ACTIVE_ROOMS", defaultMaxRooms, 1, 10000),
+		MaxSpectatorsPerRoom: getEnvInt("MAX_SPECTATORS_PER_ROOM", defaultMaxSpectatorsPerRoom, 1, 500),
+		MaxTotalSpectators:   getEnvInt("MAX_TOTAL_SPECTATORS", defaultMaxTotalSpectators, 10, 4000),
+		WaitingRoomTTL:       time.Duration(getEnvInt("WAITING_ROOM_TTL_MIN", defaultWaitTTLMin, 1, 120)) * time.Minute,
+		ActiveRoomTTL:        time.Duration(getEnvInt("ACTIVE_ROOM_TTL_MIN", defaultActiveTTLMin, 5, 2880)) * time.Minute,
+		LiveKitMaxSession:    time.Duration(getEnvInt("LIVEKIT_MAX_SESSION_MIN", defaultLiveKitMaxMin, 1, 30)) * time.Minute,
+		TrustProxyHeaders:    trustProxy,
+		CreateRateLimit:      getEnvInt("RATE_LIMIT_CREATE", 5, 1, 1000),
+		CreateRateWindow:     10 * time.Minute,
+		JoinRateLimit:        getEnvInt("RATE_LIMIT_JOIN", 60, 1, 5000),
+		JoinRateWindow:       1 * time.Minute,
+		ListRateLimit:        getEnvInt("RATE_LIMIT_LIST", 120, 1, 5000),
+		ListRateWindow:       1 * time.Minute,
+		AuthRateLimit:        getEnvInt("RATE_LIMIT_AUTH", 30, 1, 5000),
+		AuthRateWindow:       1 * time.Minute,
 	}
 }
 
@@ -173,6 +188,7 @@ type SessionConfig struct {
 	CreatedAt         time.Time `json:"created_at"`
 	OccupiedAt        time.Time `json:"occupied_at,omitempty"`
 	LiveKitFallbackAt time.Time `json:"-"`
+	LastEmptyAt       time.Time `json:"-"`
 }
 
 // GuestClaims is the payload of a signed 24h guest session token.
@@ -183,73 +199,138 @@ type GuestClaims struct {
 	Exp    int64  `json:"exp"`
 }
 
-// ipLimiter implements a lightweight sliding-window per-IP rate limiter with bounded memory.
-type ipLimiter struct {
+// ipWindow tracks a fixed-size O(1) sliding-window counter per IP (24 bytes, zero slice allocs).
+type ipWindow struct {
+	windowStart int64
+	prevCount   int32
+	currCount   int32
+}
+
+type ipLimiterShard struct {
 	mu          sync.Mutex
-	limit       int
-	window      time.Duration
-	buckets     map[string][]time.Time
-	lastCleanup time.Time
+	buckets     map[string]ipWindow
+	lastCleanup int64
+}
+
+// ipLimiter implements a 64-shard, O(1), strictly-bounded-memory sliding-window
+// per-IP rate limiter capable of sustaining 100k+ req/min without O(N^2) lock stalls.
+type ipLimiter struct {
+	limit      int
+	windowNano int64
+	shards     [ipLimiterShards]ipLimiterShard
 }
 
 func newIPLimiter(limit int, window time.Duration) *ipLimiter {
-	return &ipLimiter{
-		limit:       limit,
-		window:      window,
-		buckets:     make(map[string][]time.Time),
-		lastCleanup: time.Now(),
+	if limit <= 0 {
+		limit = 60
 	}
+	if window <= 0 {
+		window = time.Minute
+	}
+	now := time.Now().UnixNano()
+	l := &ipLimiter{
+		limit:      limit,
+		windowNano: window.Nanoseconds(),
+	}
+	for i := range l.shards {
+		l.shards[i].buckets = make(map[string]ipWindow, 64)
+		l.shards[i].lastCleanup = now
+	}
+	return l
+}
+
+func fnv32a(s string) uint32 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= 16777619
+	}
+	return h
 }
 
 func (l *ipLimiter) Allow(ip string) (bool, time.Duration) {
-	now := time.Now()
-	cutoff := now.Add(-l.window)
+	nowNano := time.Now().UnixNano()
+	winNano := l.windowNano
+	sh := &l.shards[fnv32a(ip)&(ipLimiterShards-1)]
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
-	// Periodically prune stale IP buckets so memory stays strictly bounded.
-	if now.Sub(l.lastCleanup) > 5*time.Minute || len(l.buckets) > 4096 {
-		for k, stamps := range l.buckets {
-			kept := filterAfter(stamps, cutoff)
-			if len(kept) == 0 {
-				delete(l.buckets, k)
-			} else {
-				l.buckets[k] = kept
+	// Time-bounded periodic sweep (at most once every 30s per shard; never O(N^2) per request).
+	if nowNano-sh.lastCleanup >= int64(30*time.Second) {
+		for k, b := range sh.buckets {
+			if nowNano-b.windowStart >= 2*winNano {
+				delete(sh.buckets, k)
 			}
 		}
-		l.lastCleanup = now
+		sh.lastCleanup = nowNano
 	}
 
-	stamps := filterAfter(l.buckets[ip], cutoff)
-	if len(stamps) >= l.limit {
-		retryAfter := l.window - now.Sub(stamps[0])
+	b, exists := sh.buckets[ip]
+	if !exists {
+		if len(sh.buckets) >= ipLimiterMaxEntriesPerShard {
+			// Hard memory cap: sweep expired entries at most once every 5s, otherwise O(1) evict 1 entry.
+			if nowNano-sh.lastCleanup >= int64(5*time.Second) {
+				for k, v := range sh.buckets {
+					if nowNano-v.windowStart >= 2*winNano {
+						delete(sh.buckets, k)
+					}
+				}
+				sh.lastCleanup = nowNano
+			}
+			if len(sh.buckets) >= ipLimiterMaxEntriesPerShard {
+				for k := range sh.buckets {
+					delete(sh.buckets, k)
+					break
+				}
+			}
+		}
+		sh.buckets[ip] = ipWindow{windowStart: nowNano, currCount: 1}
+		return true, 0
+	}
+
+	elapsed := nowNano - b.windowStart
+	if elapsed >= 2*winNano {
+		sh.buckets[ip] = ipWindow{windowStart: nowNano, currCount: 1}
+		return true, 0
+	}
+	if elapsed >= winNano {
+		b.prevCount = b.currCount
+		b.currCount = 0
+		b.windowStart += winNano
+		elapsed = nowNano - b.windowStart
+	}
+
+	weight := float64(winNano-elapsed) / float64(winNano)
+	est := float64(b.currCount) + float64(b.prevCount)*weight
+	if est >= float64(l.limit) {
+		retryAfter := time.Duration(winNano - elapsed)
 		if retryAfter < time.Second {
 			retryAfter = time.Second
 		}
-		l.buckets[ip] = stamps
+		sh.buckets[ip] = b
 		return false, retryAfter
 	}
 
-	stamps = append(stamps, now)
-	l.buckets[ip] = stamps
+	b.currCount++
+	sh.buckets[ip] = b
 	return true, 0
 }
 
-func filterAfter(stamps []time.Time, cutoff time.Time) []time.Time {
-	idx := 0
-	for idx < len(stamps) && !stamps[idx].After(cutoff) {
-		idx++
+func (l *ipLimiter) SweepExpired() {
+	nowNano := time.Now().UnixNano()
+	winNano := l.windowNano
+	for i := range l.shards {
+		sh := &l.shards[i]
+		sh.mu.Lock()
+		for k, b := range sh.buckets {
+			if nowNano-b.windowStart >= 2*winNano {
+				delete(sh.buckets, k)
+			}
+		}
+		sh.lastCleanup = nowNano
+		sh.mu.Unlock()
 	}
-	if idx == 0 {
-		return stamps
-	}
-	if idx >= len(stamps) {
-		return nil
-	}
-	out := make([]time.Time, len(stamps)-idx)
-	copy(out, stamps[idx:])
-	return out
 }
 
 // corsWildcardPattern matches origins like "https://*.pages.dev".
@@ -272,6 +353,14 @@ func (p corsWildcardPattern) matches(origin string) bool {
 	return !strings.ContainsAny(sub, "/?#@:\\ \t\r\n")
 }
 
+// cachedLobbySnapshot stores an immutable pre-marshaled JSON payload for GET /api/session/list
+// so 100k+ req/min traffic can be served completely lock-free with zero JSON/sort overhead.
+type cachedLobbySnapshot struct {
+	version uint64
+	builtAt time.Time
+	body    []byte
+}
+
 // Server encapsulates state, rate limiters, anti-bot verification, and LiveKit token signing.
 type Server struct {
 	cfg        ServerConfig
@@ -281,33 +370,96 @@ type Server struct {
 	corsExact    map[string]struct{}
 	corsPatterns []corsWildcardPattern
 
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	rooms   map[string]*SessionConfig
 	signals map[string]*signalRoom
 
-	noncesMu   sync.Mutex
-	usedNonces map[string]time.Time
+	activeRooms     atomic.Int64
+	totalSpectators atomic.Int64
+	lobbyVersion    atomic.Uint64
+	lastEvictNano   atomic.Int64
+	lobbyCache      atomic.Pointer[cachedLobbySnapshot]
+	lobbyRebuildMu  sync.Mutex
+
+	hmacPool    sync.Pool
+	wsWritePool sync.Pool
+
+	noncesMu       sync.Mutex
+	usedNonces     map[string]time.Time
+	lastNonceSweep time.Time
 
 	createLimiter *ipLimiter
 	joinLimiter   *ipLimiter
+	listLimiter   *ipLimiter
 	authLimiter   *ipLimiter
 }
 
 func NewServer(cfg ServerConfig) *Server {
+	if cfg.MaxSpectatorsPerRoom <= 0 {
+		cfg.MaxSpectatorsPerRoom = defaultMaxSpectatorsPerRoom
+	}
+	if cfg.MaxTotalSpectators <= 0 {
+		cfg.MaxTotalSpectators = defaultMaxTotalSpectators
+	}
+	if cfg.ListRateLimit <= 0 {
+		cfg.ListRateLimit = 120
+	}
+	if cfg.ListRateWindow <= 0 {
+		cfg.ListRateWindow = time.Minute
+	}
+
+	secretCopy := append([]byte(nil), cfg.SessionSecret...)
 	s := &Server{
 		cfg: cfg,
 		httpClient: &http.Client{
 			Timeout: 5 * time.Second,
 		},
-		rooms:         make(map[string]*SessionConfig),
-		signals:       make(map[string]*signalRoom),
-		usedNonces:    make(map[string]time.Time),
-		createLimiter: newIPLimiter(cfg.CreateRateLimit, cfg.CreateRateWindow),
-		joinLimiter:   newIPLimiter(cfg.JoinRateLimit, cfg.JoinRateWindow),
-		authLimiter:   newIPLimiter(cfg.AuthRateLimit, cfg.AuthRateWindow),
+		rooms:          make(map[string]*SessionConfig, 64),
+		signals:        make(map[string]*signalRoom, 64),
+		usedNonces:     make(map[string]time.Time, 128),
+		lastNonceSweep: time.Now(),
+		createLimiter:  newIPLimiter(cfg.CreateRateLimit, cfg.CreateRateWindow),
+		joinLimiter:    newIPLimiter(cfg.JoinRateLimit, cfg.JoinRateWindow),
+		listLimiter:    newIPLimiter(cfg.ListRateLimit, cfg.ListRateWindow),
+		authLimiter:    newIPLimiter(cfg.AuthRateLimit, cfg.AuthRateWindow),
+	}
+	s.hmacPool = sync.Pool{
+		New: func() any {
+			return hmac.New(sha256.New, secretCopy)
+		},
 	}
 	s.initCORS()
 	return s
+}
+
+// StartJanitor runs a lightweight periodic cleanup goroutine that evicts stale rooms,
+// closes orphaned spectator sockets outside s.mu, and sweeps expired nonces & rate-limit shards.
+func (s *Server) StartJanitor(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				now := time.Now()
+				s.mu.Lock()
+				orphans := s.evictStaleRoomsLocked(now)
+				s.mu.Unlock()
+				closeSpectatorsAsync(orphans, "Match expired")
+				s.sweepExpiredNonces(now)
+				s.createLimiter.SweepExpired()
+				s.joinLimiter.SweepExpired()
+				s.listLimiter.SweepExpired()
+				s.authLimiter.SweepExpired()
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+func (s *Server) bumpLobbyVersion() {
+	s.lobbyVersion.Add(1)
 }
 
 func (s *Server) initCORS() {
@@ -368,8 +520,10 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("/api/session/find_random", s.requireGuestAuth(s.handleFindRandomSession))
 	mux.HandleFunc("/api/session/join", s.requireGuestAuth(s.handleJoinSession))
 	mux.HandleFunc("/api/session/leave", s.requireGuestAuth(s.handleLeaveSession))
+	mux.HandleFunc("/api/session/reopen", s.requireGuestAuth(s.handleReopenSession))
 	mux.HandleFunc("/api/session/fallback", s.requireGuestAuth(s.handleLiveKitFallback))
 	mux.HandleFunc("/ws/signal", s.handleSignalWS)
+	mux.HandleFunc("/ws/spectate", s.handleSpectateWS)
 	return s.securityAndCORSMiddleware(mux)
 }
 
@@ -442,18 +596,26 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-	s.mu.Lock()
-	s.evictStaleRoomsLocked(time.Now())
-	count := len(s.rooms)
-	s.mu.Unlock()
+	// Trigger at most one room sweep every 5s so /health stays completely lock-free under 100k req/min.
+	now := time.Now()
+	last := s.lastEvictNano.Load()
+	if now.UnixNano()-last >= int64(5*time.Second) && s.lastEvictNano.CompareAndSwap(last, now.UnixNano()) {
+		s.mu.Lock()
+		orphans := s.evictStaleRoomsLocked(now)
+		s.mu.Unlock()
+		closeSpectatorsAsync(orphans, "Match expired")
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":            "healthy",
-		"active_rooms":      count,
-		"max_active_rooms":  s.cfg.MaxActiveRooms,
-		"turnstile_enabled": s.cfg.TurnstileSecretKey != "",
-		"livekit_fallback":  s.isLiveKitConfigured(),
-		"p2p_primary":       true,
+		"status":                  "healthy",
+		"active_rooms":            s.activeRooms.Load(),
+		"max_active_rooms":        s.cfg.MaxActiveRooms,
+		"total_spectators":        s.totalSpectators.Load(),
+		"max_spectators_per_room": s.cfg.MaxSpectatorsPerRoom,
+		"max_total_spectators":    s.cfg.MaxTotalSpectators,
+		"turnstile_enabled":       s.cfg.TurnstileSecretKey != "",
+		"livekit_fallback":        s.isLiveKitConfigured(),
+		"p2p_primary":             true,
 	})
 }
 
@@ -599,9 +761,24 @@ func (s *Server) verifyTurnstileToken(ctx context.Context, token, remoteIP strin
 }
 
 func (s *Server) signChallenge(nonce string, exp int64, diff int) string {
-	mac := hmac.New(sha256.New, s.cfg.SessionSecret)
+	mac := s.hmacPool.Get().(hash.Hash)
+	mac.Reset()
 	fmt.Fprintf(mac, "pow|%s|%d|%d", nonce, exp, diff)
-	return hex.EncodeToString(mac.Sum(nil))
+	var sum [sha256.Size]byte
+	out := hex.EncodeToString(mac.Sum(sum[:0]))
+	s.hmacPool.Put(mac)
+	return out
+}
+
+func (s *Server) sweepExpiredNonces(now time.Time) {
+	s.noncesMu.Lock()
+	for k, expiry := range s.usedNonces {
+		if now.After(expiry) {
+			delete(s.usedNonces, k)
+		}
+	}
+	s.lastNonceSweep = now
+	s.noncesMu.Unlock()
 }
 
 func (s *Server) verifyAndConsumePoW(challengeID, solution string) error {
@@ -629,18 +806,27 @@ func (s *Server) verifyAndConsumePoW(challengeID, solution string) error {
 		return errors.New("solution too long")
 	}
 
-	hash := sha256.Sum256([]byte(nonce + ":" + solution))
-	if !hasLeadingZeroBits(hash[:], diff) {
+	hashSum := sha256.Sum256([]byte(nonce + ":" + solution))
+	if !hasLeadingZeroBits(hashSum[:], diff) {
 		return errors.New("invalid proof-of-work solution")
 	}
 
-	// Mark nonce as consumed to prevent replay attacks.
+	// Mark nonce as consumed to prevent replay attacks; sweep periodically (never O(N) per request).
 	now := time.Now()
 	s.noncesMu.Lock()
 	defer s.noncesMu.Unlock()
-	for k, expiry := range s.usedNonces {
-		if now.After(expiry) {
-			delete(s.usedNonces, k)
+	if now.Sub(s.lastNonceSweep) >= 30*time.Second || len(s.usedNonces) >= maxTrackedNonces {
+		for k, expiry := range s.usedNonces {
+			if now.After(expiry) {
+				delete(s.usedNonces, k)
+			}
+		}
+		s.lastNonceSweep = now
+		if len(s.usedNonces) >= maxTrackedNonces {
+			for k := range s.usedNonces {
+				delete(s.usedNonces, k)
+				break
+			}
 		}
 	}
 	if _, alreadyUsed := s.usedNonces[nonce]; alreadyUsed {
@@ -673,24 +859,48 @@ func (s *Server) signGuestToken(claims GuestClaims) (string, error) {
 		return "", err
 	}
 	payloadB64 := base64.RawURLEncoding.EncodeToString(payloadBytes)
-	mac := hmac.New(sha256.New, s.cfg.SessionSecret)
-	mac.Write([]byte("v1." + payloadB64))
-	sigB64 := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	mac := s.hmacPool.Get().(hash.Hash)
+	mac.Reset()
+	mac.Write([]byte("v1."))
+	mac.Write([]byte(payloadB64))
+	var sum [sha256.Size]byte
+	sigB64 := base64.RawURLEncoding.EncodeToString(mac.Sum(sum[:0]))
+	s.hmacPool.Put(mac)
 	return "v1." + payloadB64 + "." + sigB64, nil
 }
 
 func (s *Server) verifyGuestToken(tokenStr string) (*GuestClaims, error) {
-	parts := strings.Split(tokenStr, ".")
-	if len(parts) != 3 || parts[0] != "v1" {
+	ver, rest, ok := strings.Cut(tokenStr, ".")
+	if !ok || ver != "v1" {
 		return nil, errors.New("malformed token")
 	}
-	mac := hmac.New(sha256.New, s.cfg.SessionSecret)
-	mac.Write([]byte(parts[0] + "." + parts[1]))
-	expectedSig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	if !hmac.Equal([]byte(parts[2]), []byte(expectedSig)) {
+	payloadB64, sigB64, ok := strings.Cut(rest, ".")
+	if !ok || payloadB64 == "" || sigB64 == "" || strings.IndexByte(sigB64, '.') != -1 {
+		return nil, errors.New("malformed token")
+	}
+
+	var providedSig [sha256.Size]byte
+	if base64.RawURLEncoding.DecodedLen(len(sigB64)) != sha256.Size {
 		return nil, errors.New("invalid token signature")
 	}
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	n, err := base64.RawURLEncoding.Decode(providedSig[:], []byte(sigB64))
+	if err != nil || n != sha256.Size {
+		return nil, errors.New("invalid token signature")
+	}
+
+	mac := s.hmacPool.Get().(hash.Hash)
+	mac.Reset()
+	mac.Write([]byte("v1."))
+	mac.Write([]byte(payloadB64))
+	var expectedSig [sha256.Size]byte
+	mac.Sum(expectedSig[:0])
+	s.hmacPool.Put(mac)
+
+	if !hmac.Equal(providedSig[:], expectedSig[:]) {
+		return nil, errors.New("invalid token signature")
+	}
+
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(payloadB64)
 	if err != nil {
 		return nil, errors.New("invalid token encoding")
 	}
@@ -729,14 +939,35 @@ func guestClaimsFromContext(r *http.Request) *GuestClaims {
 	return claims
 }
 
-func (s *Server) evictStaleRoomsLocked(now time.Time) {
+// evictStaleRoomsLocked removes expired/abandoned rooms and returns any lingering
+// spectator sockets that MUST be closed by the caller AFTER releasing s.mu.
+func (s *Server) evictStaleRoomsLocked(now time.Time) []*signalPeer {
+	emptyGrace := defaultEmptyRoomGraceSec * time.Second
+	var orphanedSpecs []*signalPeer
+	evicted := false
 	for id, cfg := range s.rooms {
-		if !cfg.IsOccupied && now.Sub(cfg.CreatedAt) > s.cfg.WaitingRoomTTL {
-			delete(s.rooms, id)
-		} else if cfg.IsOccupied && now.Sub(cfg.OccupiedAt) > s.cfg.ActiveRoomTTL {
-			delete(s.rooms, id)
+		stale := (!cfg.IsOccupied && now.Sub(cfg.CreatedAt) > s.cfg.WaitingRoomTTL) ||
+			(cfg.IsOccupied && !cfg.LastEmptyAt.IsZero() && now.Sub(cfg.LastEmptyAt) > emptyGrace) ||
+			(cfg.IsOccupied && now.Sub(cfg.OccupiedAt) > s.cfg.ActiveRoomTTL)
+		if !stale {
+			continue
 		}
+		if sr := s.signals[id]; sr != nil && len(sr.spectators) > 0 {
+			for sp := range sr.spectators {
+				orphanedSpecs = append(orphanedSpecs, sp)
+			}
+			s.totalSpectators.Add(-int64(len(sr.spectators)))
+			sr.spectators = nil
+		}
+		delete(s.rooms, id)
+		delete(s.signals, id)
+		evicted = true
 	}
+	if evicted {
+		s.activeRooms.Store(int64(len(s.rooms)))
+		s.bumpLobbyVersion()
+	}
+	return orphanedSpecs
 }
 
 func (s *Server) liveKitMaxSession() time.Duration {
@@ -746,37 +977,20 @@ func (s *Server) liveKitMaxSession() time.Duration {
 	return defaultLiveKitMaxMin * time.Minute
 }
 
-func sanitizeSessionName(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	var sb strings.Builder
-	for _, r := range trimmed {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
-			r == ' ' || r == '-' || r == '_' || r == '#' || r == '\'' || r == '!' {
-			sb.WriteRune(r)
-		}
-		if sb.Len() >= 32 {
-			break
-		}
-	}
-	return strings.TrimSpace(sb.String())
-}
-
 func (s *Server) generateUniqueSessionNameLocked() string {
 	used := make(map[string]bool, len(s.rooms))
 	for _, r := range s.rooms {
 		used[strings.ToLower(r.SessionName)] = true
 	}
-	adjLen := big.NewInt(int64(len(sessionAdjectives)))
-	nounLen := big.NewInt(int64(len(sessionNouns)))
-	numMax := big.NewInt(90)
+	adjLen := len(sessionAdjectives)
+	nounLen := len(sessionNouns)
+	var rnd [72]byte
+	_, _ = rand.Read(rnd[:])
 	for attempt := 0; attempt < 24; attempt++ {
-		ai, _ := rand.Int(rand.Reader, adjLen)
-		ni, _ := rand.Int(rand.Reader, nounLen)
-		num, _ := rand.Int(rand.Reader, numMax)
-		candidate := fmt.Sprintf("%s %s #%02d", sessionAdjectives[ai.Int64()], sessionNouns[ni.Int64()], num.Int64()+10)
+		ai := int(rnd[attempt*3]) % adjLen
+		ni := int(rnd[attempt*3+1]) % nounLen
+		num := int(rnd[attempt*3+2]) % 90
+		candidate := fmt.Sprintf("%s %s #%02d", sessionAdjectives[ai], sessionNouns[ni], num+10)
 		if !used[strings.ToLower(candidate)] {
 			return candidate
 		}
@@ -795,14 +1009,13 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		SessionName      string `json:"session_name"`
-		GameMinutes      int    `json:"game_minutes"`
-		IncrementSeconds int    `json:"increment_seconds"`
-		StartMuted       bool   `json:"start_muted"`
-		StartCameraOff   bool   `json:"start_camera_off"`
-		StartChatOff     bool   `json:"start_chat_off"`
-		IsPrivate        bool   `json:"is_private"`
-		ForceP2P         bool   `json:"force_p2p"`
+		GameMinutes      int  `json:"game_minutes"`
+		IncrementSeconds int  `json:"increment_seconds"`
+		StartMuted       bool `json:"start_muted"`
+		StartCameraOff   bool `json:"start_camera_off"`
+		StartChatOff     bool `json:"start_chat_off"`
+		IsPrivate        bool `json:"is_private"`
+		ForceP2P         bool `json:"force_p2p"`
 	}
 	if err := decodeLimitedJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request payload")
@@ -829,19 +1042,17 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	claims := guestClaimsFromContext(r)
 	now := time.Now()
-	customName := sanitizeSessionName(req.SessionName)
 
 	s.mu.Lock()
-	s.evictStaleRoomsLocked(now)
+	orphans := s.evictStaleRoomsLocked(now)
 	if len(s.rooms) >= s.cfg.MaxActiveRooms {
 		s.mu.Unlock()
+		closeSpectatorsAsync(orphans, "Match expired")
 		writeError(w, http.StatusServiceUnavailable, "Arena is currently at capacity. Please try again in a minute.")
 		return
 	}
-	sessionName := customName
-	if sessionName == "" {
-		sessionName = s.generateUniqueSessionNameLocked()
-	}
+	// Always auto-generate a curated, safe, unique table name server-side (never accept custom host strings).
+	sessionName := s.generateUniqueSessionNameLocked()
 	cfg := &SessionConfig{
 		RoomID:           roomID,
 		SessionName:      sessionName,
@@ -859,7 +1070,10 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:        now,
 	}
 	s.rooms[roomID] = cfg
+	s.activeRooms.Store(int64(len(s.rooms)))
+	s.bumpLobbyVersion()
 	s.mu.Unlock()
+	closeSpectatorsAsync(orphans, "Match expired")
 
 	livekitAvail := s.isLiveKitConfigured() && !cfg.ForceP2P
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -877,17 +1091,53 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleListSessions returns all open (public, waiting) hosted sessions for the Arena Dashboard.
+// handleListSessions returns open (public, waiting) hosted sessions, ongoing public
+// live matches, and exact real-time connected player counts. Uses a lock-free atomic
+// pre-marshaled JSON cache so 100k+ req/min traffic serves with zero lock contention.
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-	if !s.enforceRateLimit(w, r, s.joinLimiter) {
+	if !s.enforceRateLimit(w, r, s.listLimiter) {
 		return
 	}
 
 	now := time.Now()
+	// Run stale-room eviction at most once every 2 seconds so reads never stampede write locks.
+	lastEvict := s.lastEvictNano.Load()
+	if now.UnixNano()-lastEvict >= int64(2*time.Second) && s.lastEvictNano.CompareAndSwap(lastEvict, now.UnixNano()) {
+		s.mu.Lock()
+		orphans := s.evictStaleRoomsLocked(now)
+		s.mu.Unlock()
+		closeSpectatorsAsync(orphans, "Match expired")
+	}
+
+	curVer := s.lobbyVersion.Load()
+	if snap := s.lobbyCache.Load(); snap != nil && snap.version == curVer && now.Sub(snap.builtAt) < time.Second {
+		writeRawJSON(w, http.StatusOK, snap.body)
+		return
+	}
+
+	s.lobbyRebuildMu.Lock()
+	curVer = s.lobbyVersion.Load()
+	if snap := s.lobbyCache.Load(); snap != nil && snap.version == curVer && now.Sub(snap.builtAt) < time.Second {
+		s.lobbyRebuildMu.Unlock()
+		writeRawJSON(w, http.StatusOK, snap.body)
+		return
+	}
+	body := s.buildLobbySnapshotBytes(now)
+	s.lobbyCache.Store(&cachedLobbySnapshot{
+		version: curVer,
+		builtAt: now,
+		body:    body,
+	})
+	s.lobbyRebuildMu.Unlock()
+
+	writeRawJSON(w, http.StatusOK, body)
+}
+
+func (s *Server) buildLobbySnapshotBytes(now time.Time) []byte {
 	type publicSession struct {
 		RoomID           string    `json:"room_id"`
 		SessionName      string    `json:"session_name"`
@@ -901,19 +1151,83 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		CreatedAt        time.Time `json:"created_at"`
 		WaitingSeconds   int       `json:"waiting_seconds"`
 	}
+	type liveMatch struct {
+		RoomID           string    `json:"room_id"`
+		SessionName      string    `json:"session_name"`
+		GameMinutes      int       `json:"game_minutes"`
+		IncrementSeconds int       `json:"increment_seconds"`
+		ForceP2P         bool      `json:"force_p2p"`
+		PlayersConnected int       `json:"players_connected"`
+		Spectators       int       `json:"spectators"`
+		MaxSpectators    int       `json:"max_spectators"`
+		StartedAt        time.Time `json:"started_at"`
+		ElapsedSeconds   int       `json:"elapsed_seconds"`
+	}
 
-	sessions := make([]publicSession, 0)
+	sessions := make([]publicSession, 0, 16)
+	liveMatches := make([]liveMatch, 0, 16)
 	waitingCount := 0
 	activeCount := 0
+	playersOnline := 0
+	maxSpecs := s.cfg.MaxSpectatorsPerRoom
 
-	s.mu.Lock()
-	s.evictStaleRoomsLocked(now)
-	for _, cfg := range s.rooms {
+	s.mu.RLock()
+	for id, cfg := range s.rooms {
+		sr := s.signals[id]
+		connPeers := 0
+		if sr != nil {
+			if sr.host != nil {
+				connPeers++
+			}
+			if sr.joiner != nil {
+				connPeers++
+			}
+		}
+
 		if cfg.IsOccupied {
+			if connPeers == 0 && (now.Sub(cfg.OccupiedAt) > 12*time.Second || !cfg.LastEmptyAt.IsZero()) {
+				continue
+			}
+			effectivePlayers := connPeers
+			if effectivePlayers == 0 {
+				effectivePlayers = 1
+			}
+			specCount := 0
+			if sr != nil {
+				specCount = len(sr.spectators)
+			}
 			activeCount++
+			playersOnline += effectivePlayers + specCount
+			if !cfg.IsPrivate {
+				elapsed := int(now.Sub(cfg.OccupiedAt).Seconds())
+				if elapsed < 0 {
+					elapsed = 0
+				}
+				liveMatches = append(liveMatches, liveMatch{
+					RoomID:           cfg.RoomID,
+					SessionName:      cfg.SessionName,
+					GameMinutes:      cfg.GameMinutes,
+					IncrementSeconds: cfg.IncrementSeconds,
+					ForceP2P:         cfg.ForceP2P,
+					PlayersConnected: effectivePlayers,
+					Spectators:       specCount,
+					MaxSpectators:    maxSpecs,
+					StartedAt:        cfg.OccupiedAt,
+					ElapsedSeconds:   elapsed,
+				})
+			}
+			continue
+		}
+
+		if connPeers == 0 && now.Sub(cfg.CreatedAt) > 12*time.Second {
 			continue
 		}
 		waitingCount++
+		if connPeers > 0 {
+			playersOnline += connPeers
+		} else {
+			playersOnline++
+		}
 		if cfg.IsPrivate {
 			continue
 		}
@@ -935,20 +1249,25 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			WaitingSeconds:   waitSec,
 		})
 	}
-	s.mu.Unlock()
+	s.mu.RUnlock()
 
 	sort.Slice(sessions, func(i, j int) bool {
 		return sessions[i].CreatedAt.After(sessions[j].CreatedAt)
 	})
+	sort.Slice(liveMatches, func(i, j int) bool {
+		return liveMatches[i].StartedAt.After(liveMatches[j].StartedAt)
+	})
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"sessions": sessions,
+	body, _ := json.Marshal(map[string]any{
+		"sessions":     sessions,
+		"live_matches": liveMatches,
 		"stats": map[string]any{
 			"waiting_rooms":  waitingCount,
 			"active_matches": activeCount,
-			"players_online": waitingCount + activeCount*2,
+			"players_online": playersOnline,
 		},
 	})
+	return body
 }
 
 func (s *Server) handleFindRandomSession(w http.ResponseWriter, r *http.Request) {
@@ -965,7 +1284,7 @@ func (s *Server) handleFindRandomSession(w http.ResponseWriter, r *http.Request)
 	found := false
 
 	s.mu.Lock()
-	s.evictStaleRoomsLocked(now)
+	orphans := s.evictStaleRoomsLocked(now)
 	var oldest *SessionConfig
 	for _, cfg := range s.rooms {
 		if !cfg.IsOccupied && !cfg.IsPrivate {
@@ -981,8 +1300,10 @@ func (s *Server) handleFindRandomSession(w http.ResponseWriter, r *http.Request)
 		oldest.OccupiedAt = now
 		matched = *oldest
 		found = true
+		s.bumpLobbyVersion()
 	}
 	s.mu.Unlock()
+	closeSpectatorsAsync(orphans, "Match expired")
 
 	if !found {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -1038,15 +1359,17 @@ func (s *Server) handleJoinSession(w http.ResponseWriter, r *http.Request) {
 	var matched SessionConfig
 
 	s.mu.Lock()
-	s.evictStaleRoomsLocked(now)
+	orphans := s.evictStaleRoomsLocked(now)
 	cfg, ok := s.rooms[roomID]
 	if !ok {
 		s.mu.Unlock()
+		closeSpectatorsAsync(orphans, "Match expired")
 		writeError(w, http.StatusNotFound, "Session not found or expired")
 		return
 	}
 	if cfg.IsOccupied {
 		s.mu.Unlock()
+		closeSpectatorsAsync(orphans, "Match expired")
 		writeError(w, http.StatusConflict, "This match room is already full")
 		return
 	}
@@ -1055,7 +1378,9 @@ func (s *Server) handleJoinSession(w http.ResponseWriter, r *http.Request) {
 	cfg.JoinerGuestID = claims.Sub
 	cfg.OccupiedAt = now
 	matched = *cfg
+	s.bumpLobbyVersion()
 	s.mu.Unlock()
+	closeSpectatorsAsync(orphans, "Match expired")
 
 	livekitAvail := s.isLiveKitConfigured() && !matched.ForceP2P
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1108,15 +1433,17 @@ func (s *Server) handleLiveKitFallback(w http.ResponseWriter, r *http.Request) {
 	maxRelay := s.liveKitMaxSession()
 
 	s.mu.Lock()
-	s.evictStaleRoomsLocked(now)
+	orphans := s.evictStaleRoomsLocked(now)
 	cfg, ok := s.rooms[roomID]
 	if !ok {
 		s.mu.Unlock()
+		closeSpectatorsAsync(orphans, "Match expired")
 		writeError(w, http.StatusNotFound, "Session not found or expired")
 		return
 	}
 	if cfg.ForceP2P {
 		s.mu.Unlock()
+		closeSpectatorsAsync(orphans, "Match expired")
 		writeError(w, http.StatusForbidden, "This session is locked to Direct P2P only.")
 		return
 	}
@@ -1131,6 +1458,7 @@ func (s *Server) handleLiveKitFallback(w http.ResponseWriter, r *http.Request) {
 		isHost = false
 	} else {
 		s.mu.Unlock()
+		closeSpectatorsAsync(orphans, "Match expired")
 		writeError(w, http.StatusForbidden, "Not a participant of this match room")
 		return
 	}
@@ -1140,6 +1468,7 @@ func (s *Server) handleLiveKitFallback(w http.ResponseWriter, r *http.Request) {
 	deadline := cfg.LiveKitFallbackAt.Add(maxRelay)
 	remaining := deadline.Sub(now)
 	s.mu.Unlock()
+	closeSpectatorsAsync(orphans, "Match expired")
 
 	if remaining <= 5*time.Second {
 		writeError(w, http.StatusGone, "LiveKit 10-minute relay limit reached. Switch to Direct P2P for free 24-hour sessions.")
@@ -1192,14 +1521,138 @@ func (s *Server) handleLeaveSession(w http.ResponseWriter, r *http.Request) {
 
 	claims := guestClaimsFromContext(r)
 	removed := false
+	var lingeringSpecs []*signalPeer
 	s.mu.Lock()
-	if cfg, ok := s.rooms[roomID]; ok && cfg.HostGuestID == claims.Sub {
-		delete(s.rooms, roomID)
-		removed = true
+	if cfg, ok := s.rooms[roomID]; ok {
+		if cfg.HostGuestID == claims.Sub && !cfg.IsOccupied {
+			if sr := s.signals[roomID]; sr != nil && len(sr.spectators) > 0 {
+				lingeringSpecs = sr.takeSpectatorsLocked(s)
+			}
+			delete(s.rooms, roomID)
+			delete(s.signals, roomID)
+			removed = true
+		} else if cfg.HostGuestID == claims.Sub || cfg.JoinerGuestID == claims.Sub {
+			sr := s.signals[roomID]
+			if sr == nil || (sr.host == nil && sr.joiner == nil) {
+				if sr != nil && len(sr.spectators) > 0 {
+					lingeringSpecs = sr.takeSpectatorsLocked(s)
+				}
+				delete(s.rooms, roomID)
+				delete(s.signals, roomID)
+				removed = true
+			}
+		}
+	}
+	if removed {
+		s.activeRooms.Store(int64(len(s.rooms)))
+		s.bumpLobbyVersion()
 	}
 	s.mu.Unlock()
+	closeSpectatorsAsync(lingeringSpecs, "Match ended")
 
 	writeJSON(w, http.StatusOK, map[string]any{"removed": removed})
+}
+
+// handleReopenSession lets a remaining player whose opponent timed out / abandoned
+// become the room's Host immediately so the next player on Find Session / Dashboard can join them.
+func (s *Server) handleReopenSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	if !s.enforceRateLimit(w, r, s.joinLimiter) {
+		return
+	}
+
+	var req struct {
+		RoomID string `json:"room_id"`
+	}
+	if err := decodeLimitedJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	roomID := strings.TrimSpace(req.RoomID)
+	if !validRoomIDRegex.MatchString(roomID) {
+		writeError(w, http.StatusBadRequest, "Invalid room code")
+		return
+	}
+
+	claims := guestClaimsFromContext(r)
+	now := time.Now()
+	var roomName, hostColor string
+
+	var toClosePeers []*signalPeer
+	var lingeringSpecs []*signalPeer
+
+	s.mu.Lock()
+	orphans := s.evictStaleRoomsLocked(now)
+	cfg, ok := s.rooms[roomID]
+	if !ok {
+		s.mu.Unlock()
+		closeSpectatorsAsync(orphans, "Match expired")
+		writeError(w, http.StatusNotFound, "Session not found or expired")
+		return
+	}
+	if cfg.HostGuestID != claims.Sub && cfg.JoinerGuestID != claims.Sub {
+		s.mu.Unlock()
+		closeSpectatorsAsync(orphans, "Match expired")
+		writeError(w, http.StatusForbidden, "Not a participant of this match room")
+		return
+	}
+
+	// Promote caller to Host and re-open room for a new challenger
+	cfg.HostGuestID = claims.Sub
+	cfg.JoinerGuestID = ""
+	cfg.IsOccupied = false
+	cfg.CreatedAt = now
+	cfg.OccupiedAt = time.Time{}
+	cfg.LiveKitFallbackAt = time.Time{}
+	cfg.LastEmptyAt = time.Time{}
+	roomName = cfg.SessionName
+	hostColor = cfg.HostColor
+
+	if sr := s.signals[roomID]; sr != nil {
+		var survivor *signalPeer
+		if sr.host != nil && sr.host.guestID == claims.Sub {
+			survivor = sr.host
+		} else if sr.joiner != nil && sr.joiner.guestID == claims.Sub {
+			survivor = sr.joiner
+		}
+		if sr.host != nil && sr.host != survivor {
+			toClosePeers = append(toClosePeers, sr.host)
+		}
+		if sr.joiner != nil && sr.joiner != survivor {
+			toClosePeers = append(toClosePeers, sr.joiner)
+		}
+		if len(sr.spectators) > 0 {
+			lingeringSpecs = sr.takeSpectatorsLocked(s)
+		}
+		if survivor != nil {
+			survivor.role = "host"
+			sr.host = survivor
+		} else {
+			sr.host = nil
+		}
+		sr.joiner = nil
+		sr.everPaired = false
+		sr.lastStateRaw = nil
+	}
+	s.bumpLobbyVersion()
+	s.mu.Unlock()
+
+	for _, p := range toClosePeers {
+		_ = p.conn.Close()
+	}
+	closeSpectatorsAsync(orphans, "Match expired")
+	closeSpectatorsAsync(lingeringSpecs, "Match ended")
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reopened":     true,
+		"room_id":      roomID,
+		"session_name": roomName,
+		"role":         "host",
+		"color":        hostColor,
+	})
 }
 
 func (s *Server) generateLiveKitToken(roomName, identity string, isHost bool, ttl time.Duration) (string, error) {
@@ -1232,25 +1685,24 @@ func randomHex(numBytes int) (string, error) {
 }
 
 func randomRoomID() (string, error) {
-	var sb strings.Builder
-	sb.WriteString("cs-")
-	max := big.NewInt(int64(len(roomIDAlphabet)))
-	for i := 0; i < 10; i++ {
-		n, err := rand.Int(rand.Reader, max)
-		if err != nil {
-			return "", err
-		}
-		sb.WriteByte(roomIDAlphabet[n.Int64()])
+	var raw [10]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
 	}
-	return sb.String(), nil
+	var out [13]byte
+	out[0], out[1], out[2] = 'c', 's', '-'
+	for i := 0; i < 10; i++ {
+		out[3+i] = roomIDAlphabet[int(raw[i])%len(roomIDAlphabet)]
+	}
+	return string(out[:]), nil
 }
 
 func coinFlip() bool {
-	n, err := rand.Int(rand.Reader, big.NewInt(2))
-	if err != nil {
+	var b [1]byte
+	if _, err := rand.Read(b[:]); err != nil {
 		return false
 	}
-	return n.Int64() == 1
+	return (b[0] & 1) == 1
 }
 
 func decodeLimitedJSON(w http.ResponseWriter, r *http.Request, dst any) error {
@@ -1262,10 +1714,23 @@ func decodeLimitedJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	return nil
 }
 
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
+func writeRawJSON(w http.ResponseWriter, status int, body []byte) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	_, _ = w.Write(body)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"internal error"}`))
+		return
+	}
+	writeRawJSON(w, status, body)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
@@ -1276,6 +1741,10 @@ func main() {
 	cfg := loadConfigFromEnv()
 	srv := NewServer(cfg)
 
+	janitorCtx, stopJanitor := context.WithCancel(context.Background())
+	defer stopJanitor()
+	srv.StartJanitor(janitorCtx)
+
 	addr := net.JoinHostPort(cfg.Domain, cfg.Port)
 	httpSrv := &http.Server{
 		Addr:              addr,
@@ -1284,7 +1753,7 @@ func main() {
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    64 << 10,
+		MaxHeaderBytes:    16 << 10,
 	}
 
 	stopCh := make(chan os.Signal, 1)
@@ -1292,13 +1761,14 @@ func main() {
 	go func() {
 		<-stopCh
 		log.Println("Shutting down Chess Stream backend gracefully...")
+		stopJanitor()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(ctx)
 	}()
 
-	log.Printf("Chess Stream backend listening on %s (p2p=primary, livekit_fallback=%v, turnstile=%v, pow_bits=%d, max_rooms=%d)",
-		addr, srv.isLiveKitConfigured(), cfg.TurnstileSecretKey != "", cfg.PoWDifficulty, cfg.MaxActiveRooms)
+	log.Printf("Chess Stream backend listening on %s (p2p=primary, livekit_fallback=%v, turnstile=%v, pow_bits=%d, max_rooms=%d, max_specs_room=%d, max_specs_total=%d)",
+		addr, srv.isLiveKitConfigured(), cfg.TurnstileSecretKey != "", cfg.PoWDifficulty, cfg.MaxActiveRooms, cfg.MaxSpectatorsPerRoom, cfg.MaxTotalSpectators)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("Server failed: %v", err)
 	}

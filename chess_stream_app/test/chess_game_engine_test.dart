@@ -3,6 +3,7 @@ import 'package:dartchess/dartchess.dart' as dc;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:chess_stream_app/screens/session_screen.dart';
+import 'package:chess_stream_app/screens/spectate_screen.dart';
 import 'package:chess_stream_app/services/chess_ai_engine.dart';
 import 'package:chess_stream_app/services/chess_game_engine.dart';
 import 'package:chess_stream_app/services/match_transport.dart';
@@ -192,6 +193,62 @@ void main() {
       expect(find.byType(BotEmojiFeed), findsOneWidget);
       expect(find.text('Chat'), findsOneWidget);
       expect(find.text('Hint'), findsOneWidget);
+      // Engine Review MUST stay hidden while a match is still in progress!
+      expect(find.text('📊 Review'), findsNothing);
+      expect(find.text('Review'), findsNothing);
+    });
+
+    testWidgets('enforces 2-star (emote only, no hint/message) and 3-star (pure poker face) bot modes', (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      // 2-star mode: Emote Only -> NO Hint button, NO messages
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SessionScreen(
+            isHost: true,
+            roomId: 'bot-tactician_1200',
+            playerColor: 'white',
+            botProfile: kBotProfiles[2],
+            botAssistMode: BotAssistMode.twoStars,
+            previewConfig: const SessionPreviewConfig(
+              mode: TransportMode.p2pDirect,
+              opponentConnected: true,
+              initialPgn: '1. e4 e5',
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('Hint'), findsNothing);
+      expect(find.text('💡 Hint'), findsNothing);
+      expect(find.text('★★'), findsOneWidget);
+
+      // 3-star mode: Pure Challenge -> NO Hint, NO messages, NO emoji mood changes
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SessionScreen(
+            isHost: true,
+            roomId: 'bot-tactician_1200',
+            playerColor: 'white',
+            botProfile: kBotProfiles[2],
+            botAssistMode: BotAssistMode.threeStars,
+            previewConfig: const SessionPreviewConfig(
+              mode: TransportMode.p2pDirect,
+              opponentConnected: true,
+              initialPgn: '1. e4 e5',
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('Hint'), findsNothing);
+      expect(find.text('★★★'), findsOneWidget);
+      expect(find.text('Pure Challenge'), findsOneWidget);
     });
 
     testWidgets('renders mobile landscape (800x390) cleanly without overflow', (tester) async {
@@ -255,6 +312,35 @@ void main() {
       expect(find.text('Lobby Chat'), findsOneWidget);
       expect(find.byType(EvalBarWidget), findsOneWidget);
       expect(find.byType(cg.Chessboard), findsOneWidget);
+    });
+
+    testWidgets('SpectateScreen renders read-only live board + toggleable Eval Meter cleanly', (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: SpectateScreen(
+            roomId: 'cs-spec01',
+            sessionName: 'Velvet Knight #42',
+            initialSpectators: 2,
+            maxSpectators: 3,
+            previewPgn: '1. e4 e5 2. Nf3 Nc6 3. Bb5',
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+
+      final board = tester.widget<cg.Chessboard>(find.byType(cg.Chessboard));
+      // Strictly read-only spectator board!
+      expect(board.controller.game.playerSide, cg.PlayerSide.none);
+      expect(find.text('LIVE 2/3'), findsOneWidget);
+      expect(find.byType(EvalBarWidget), findsOneWidget);
+      expect(find.text('Eval'), findsOneWidget);
     });
   });
 }
