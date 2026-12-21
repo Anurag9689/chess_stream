@@ -4,15 +4,18 @@ import 'package:flutter/material.dart';
 import '../services/board_preferences.dart';
 
 /// Modal sheet allowing players to customize Lichess board themes, piece sets,
-/// board coordinates, and premoves completely client-side.
+/// board coordinates, premoves, and client-side engine analysis settings
+/// (MultiPV lines, search depth, best-move arrows, tactical popups).
 class BoardThemeSheet extends StatefulWidget {
   final BoardPreferences initial;
   final ValueChanged<BoardPreferences> onChanged;
+  final bool focusEngineSection;
 
   const BoardThemeSheet({
     super.key,
     required this.initial,
     required this.onChanged,
+    this.focusEngineSection = false,
   });
 
   @override
@@ -34,197 +37,390 @@ class _BoardThemeSheetState extends State<BoardThemeSheet> {
     next.save();
   }
 
+  String _depthLabel(int d) {
+    switch (d) {
+      case 2:
+        return 'Depth 2 (Instant)';
+      case 3:
+        return 'Depth 3 (Balanced)';
+      case 4:
+        return 'Depth 4 (Deep)';
+      default:
+        return 'Depth 5 (Max Deep)';
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: const Color(0xFF1E293B),
-      borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-      clipBehavior: Clip.antiAlias,
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 560),
-        padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-        child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+    final engineSection = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text(
+          'ENGINE ANALYSIS & COACH (LICHESS STYLE)',
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            color: Color(0xFF06B6D4),
+            letterSpacing: 0.7,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Row(
-                  children: [
-                    Icon(Icons.palette_outlined, color: Color(0xFF06B6D4), size: 20),
-                    SizedBox(width: 8),
-                    Text(
-                      'Lichess Board & Piece Style',
+            const Text(
+              'Multiple Lines (MultiPV)',
+              style: TextStyle(fontSize: 13, color: Colors.white),
+            ),
+            Text(
+              '${_prefs.engineMultiPv} line${_prefs.engineMultiPv == 1 ? '' : 's'}',
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+                color: Color(0xFF06B6D4),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Row(
+          children: List.generate(5, (idx) {
+            final val = idx + 1;
+            final sel = _prefs.engineMultiPv == val;
+            return Expanded(
+              child: Padding(
+                padding: EdgeInsets.only(right: idx == 4 ? 0 : 6),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => _update(_prefs.copyWith(engineMultiPv: val)),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    decoration: BoxDecoration(
+                      color: sel
+                          ? const Color(0xFF7C3AED).withValues(alpha: 0.35)
+                          : const Color(0xFF0F172A),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: sel
+                            ? const Color(0xFF06B6D4)
+                            : const Color(0xFF334155),
+                        width: sel ? 1.6 : 1.0,
+                      ),
+                    ),
+                    child: Text(
+                      '$val',
+                      textAlign: TextAlign.center,
                       style: TextStyle(
-                        fontSize: 16,
+                        fontSize: 13,
                         fontWeight: FontWeight.bold,
-                        color: Colors.white,
+                        color: sel ? Colors.white : Colors.white60,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text(
+              'Deep Thinking (Search Depth)',
+              style: TextStyle(fontSize: 13, color: Colors.white),
+            ),
+            Text(
+              _depthLabel(_prefs.engineDepth),
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+                color: Colors.amberAccent,
+              ),
+            ),
+          ],
+        ),
+        Slider(
+          value: _prefs.engineDepth.toDouble(),
+          min: 2,
+          max: 5,
+          divisions: 3,
+          activeColor: const Color(0xFF06B6D4),
+          inactiveColor: Colors.white12,
+          onChanged: (v) => _update(_prefs.copyWith(engineDepth: v.round())),
+        ),
+        SwitchListTile.adaptive(
+          contentPadding: EdgeInsets.zero,
+          activeThumbColor: const Color(0xFF06B6D4),
+          title: const Text(
+            'Best-Move Board Arrows',
+            style: TextStyle(fontSize: 13, color: Colors.white),
+          ),
+          subtitle: const Text(
+            'Draw green arrows for hints & review best moves',
+            style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
+          ),
+          value: _prefs.showBestMoveArrows,
+          onChanged: (v) => _update(_prefs.copyWith(showBestMoveArrows: v)),
+        ),
+        SwitchListTile.adaptive(
+          contentPadding: EdgeInsets.zero,
+          activeThumbColor: const Color(0xFF06B6D4),
+          title: const Text(
+            'Tactical & Threat Popups',
+            style: TextStyle(fontSize: 13, color: Colors.white),
+          ),
+          subtitle: const Text(
+            'Alerts for forks, hanging pieces, openings & blunders',
+            style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
+          ),
+          value: _prefs.showTacticalPopups,
+          onChanged: (v) => _update(_prefs.copyWith(showTacticalPopups: v)),
+        ),
+      ],
+    );
+
+    final styleSection = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text(
+          'BOARD THEME',
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            color: Color(0xFF94A3B8),
+            letterSpacing: 0.7,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: ArenaBoardTheme.values.map((t) {
+            final selected = _prefs.theme == t;
+            return InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: () => _update(_prefs.copyWith(theme: t)),
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                decoration: BoxDecoration(
+                  color: selected
+                      ? const Color(0xFF7C3AED).withValues(alpha: 0.25)
+                      : const Color(0xFF0F172A),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: selected
+                        ? const Color(0xFF06B6D4)
+                        : const Color(0xFF334155),
+                    width: selected ? 1.8 : 1.0,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: Column(
+                          children: [
+                            Row(
+                              children: [
+                                Container(
+                                    width: 9,
+                                    height: 9,
+                                    color: t.scheme.lightSquare),
+                                Container(
+                                    width: 9,
+                                    height: 9,
+                                    color: t.scheme.darkSquare),
+                              ],
+                            ),
+                            Row(
+                              children: [
+                                Container(
+                                    width: 9,
+                                    height: 9,
+                                    color: t.scheme.darkSquare),
+                                Container(
+                                    width: 9,
+                                    height: 9,
+                                    color: t.scheme.lightSquare),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      t.label,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight:
+                            selected ? FontWeight.bold : FontWeight.w500,
+                        color: selected ? Colors.white : Colors.white70,
                       ),
                     ),
                   ],
                 ),
-                IconButton(
-                  icon: const Icon(Icons.close, color: Colors.white70),
-                  onPressed: () => Navigator.pop(context),
-                ),
-              ],
-            ),
-            const Divider(color: Colors.white12),
-            const SizedBox(height: 8),
-            const Text(
-              'Board Theme',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-                color: Color(0xFF94A3B8),
-                letterSpacing: 0.6,
               ),
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: ArenaBoardTheme.values.map((t) {
-                final selected = _prefs.theme == t;
-                return InkWell(
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 16),
+        const Text(
+          'PIECE SET',
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            color: Color(0xFF94A3B8),
+            letterSpacing: 0.7,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: kArenaPieceSets.map((ps) {
+            final selected = _prefs.pieceSet == ps;
+            final previewAsset = ps.assets[dc.PieceKind.whiteKnight];
+            return InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: () => _update(_prefs.copyWith(pieceSet: ps)),
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: selected
+                      ? const Color(0xFF7C3AED).withValues(alpha: 0.25)
+                      : const Color(0xFF0F172A),
                   borderRadius: BorderRadius.circular(10),
-                  onTap: () => _update(_prefs.copyWith(theme: t)),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                    decoration: BoxDecoration(
-                      color: selected
-                          ? const Color(0xFF7C3AED).withValues(alpha: 0.25)
-                          : const Color(0xFF0F172A),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: selected ? const Color(0xFF06B6D4) : const Color(0xFF334155),
-                        width: selected ? 1.8 : 1.0,
+                  border: Border.all(
+                    color: selected
+                        ? const Color(0xFF06B6D4)
+                        : const Color(0xFF334155),
+                    width: selected ? 1.8 : 1.0,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (previewAsset != null)
+                      Image(image: previewAsset, width: 22, height: 22),
+                    const SizedBox(width: 6),
+                    Text(
+                      ps.label,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight:
+                            selected ? FontWeight.bold : FontWeight.w500,
+                        color: selected ? Colors.white : Colors.white70,
                       ),
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
+                  ],
+                ),
+              ),
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 14),
+        const Divider(color: Colors.white12),
+        SwitchListTile.adaptive(
+          contentPadding: EdgeInsets.zero,
+          activeThumbColor: const Color(0xFF06B6D4),
+          title: const Text(
+            'Board Coordinates (a–h, 1–8)',
+            style: TextStyle(fontSize: 13, color: Colors.white),
+          ),
+          value: _prefs.showCoordinates,
+          onChanged: (v) => _update(_prefs.copyWith(showCoordinates: v)),
+        ),
+        SwitchListTile.adaptive(
+          contentPadding: EdgeInsets.zero,
+          activeThumbColor: const Color(0xFF06B6D4),
+          title: const Text(
+            'Enable Premoves',
+            style: TextStyle(fontSize: 13, color: Colors.white),
+          ),
+          subtitle: const Text(
+            'Queue your reply during opponent\'s turn',
+            style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
+          ),
+          value: _prefs.enablePremoves,
+          onChanged: (v) => _update(_prefs.copyWith(enablePremoves: v)),
+        ),
+      ],
+    );
+
+    return Material(
+      color: const Color(0xFF1E293B),
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+      clipBehavior: Clip.antiAlias,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: 560,
+          maxHeight: MediaQuery.of(context).size.height * 0.85,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
                       children: [
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(4),
-                          child: SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: Column(
-                              children: [
-                                Row(
-                                  children: [
-                                    Container(width: 9, height: 9, color: t.scheme.lightSquare),
-                                    Container(width: 9, height: 9, color: t.scheme.darkSquare),
-                                  ],
-                                ),
-                                Row(
-                                  children: [
-                                    Container(width: 9, height: 9, color: t.scheme.darkSquare),
-                                    Container(width: 9, height: 9, color: t.scheme.lightSquare),
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
+                        Icon(
+                          widget.focusEngineSection
+                              ? Icons.psychology_outlined
+                              : Icons.palette_outlined,
+                          color: const Color(0xFF06B6D4),
+                          size: 20,
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          t.label,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: selected ? FontWeight.bold : FontWeight.w500,
-                            color: selected ? Colors.white : Colors.white70,
+                          widget.focusEngineSection
+                              ? 'Engine & Board Settings'
+                              : 'Lichess Board, Style & Engine',
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.white,
                           ),
                         ),
                       ],
                     ),
-                  ),
-                );
-              }).toList(),
-            ),
-            const SizedBox(height: 16),
-            const Text(
-              'Piece Set',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-                color: Color(0xFF94A3B8),
-                letterSpacing: 0.6,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: kArenaPieceSets.map((ps) {
-                final selected = _prefs.pieceSet == ps;
-                final previewAsset = ps.assets[dc.PieceKind.whiteKnight];
-                return InkWell(
-                  borderRadius: BorderRadius.circular(10),
-                  onTap: () => _update(_prefs.copyWith(pieceSet: ps)),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: selected
-                          ? const Color(0xFF7C3AED).withValues(alpha: 0.25)
-                          : const Color(0xFF0F172A),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: selected ? const Color(0xFF06B6D4) : const Color(0xFF334155),
-                        width: selected ? 1.8 : 1.0,
-                      ),
+                    IconButton(
+                      icon: const Icon(Icons.close, color: Colors.white70),
+                      onPressed: () => Navigator.pop(context),
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (previewAsset != null)
-                          Image(image: previewAsset, width: 22, height: 22),
-                        const SizedBox(width: 6),
-                        Text(
-                          ps.label,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: selected ? FontWeight.bold : FontWeight.w500,
-                            color: selected ? Colors.white : Colors.white70,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }).toList(),
+                  ],
+                ),
+                const Divider(color: Colors.white12),
+                const SizedBox(height: 8),
+                if (widget.focusEngineSection) ...[
+                  engineSection,
+                  const SizedBox(height: 16),
+                  const Divider(color: Colors.white12),
+                  const SizedBox(height: 12),
+                  styleSection,
+                ] else ...[
+                  styleSection,
+                  const SizedBox(height: 16),
+                  const Divider(color: Colors.white12),
+                  const SizedBox(height: 12),
+                  engineSection,
+                ],
+              ],
             ),
-            const SizedBox(height: 14),
-            const Divider(color: Colors.white12),
-            SwitchListTile.adaptive(
-              contentPadding: EdgeInsets.zero,
-              activeThumbColor: const Color(0xFF06B6D4),
-              title: const Text(
-                'Board Coordinates (a–h, 1–8)',
-                style: TextStyle(fontSize: 13, color: Colors.white),
-              ),
-              value: _prefs.showCoordinates,
-              onChanged: (v) => _update(_prefs.copyWith(showCoordinates: v)),
-            ),
-            SwitchListTile.adaptive(
-              contentPadding: EdgeInsets.zero,
-              activeThumbColor: const Color(0xFF06B6D4),
-              title: const Text(
-                'Enable Premoves',
-                style: TextStyle(fontSize: 13, color: Colors.white),
-              ),
-              subtitle: const Text(
-                'Queue your reply during opponent\'s turn',
-                style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
-              ),
-              value: _prefs.enablePremoves,
-              onChanged: (v) => _update(_prefs.copyWith(enablePremoves: v)),
-            ),
-          ],
+          ),
         ),
-      ),
       ),
     );
   }
@@ -277,14 +473,14 @@ class CapturedPiecesRow extends StatelessWidget {
               padding: const EdgeInsets.only(right: 1),
               child: Image(
                 image: pieceAssets[_kindFor(role)]!,
-                width: 14,
-                height: 14,
+                width: 13,
+                height: 13,
               ),
             ),
         if (materialAdvantage > 0) ...[
           const SizedBox(width: 4),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
             decoration: BoxDecoration(
               color: Colors.greenAccent.withValues(alpha: 0.16),
               borderRadius: BorderRadius.circular(4),

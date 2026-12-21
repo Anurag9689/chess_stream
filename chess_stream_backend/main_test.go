@@ -29,7 +29,8 @@ func newTestConfig(turnstileURL string) ServerConfig {
 		PoWDifficulty:      8,
 		MaxActiveRooms:     5,
 		WaitingRoomTTL:     10 * time.Minute,
-		ActiveRoomTTL:      45 * time.Minute,
+		ActiveRoomTTL:      24 * time.Hour,
+		LiveKitMaxSession:  10 * time.Minute,
 		TrustProxyHeaders:  true,
 		CreateRateLimit:    5,
 		CreateRateWindow:   10 * time.Minute,
@@ -413,5 +414,125 @@ func TestWebRTCSignalingRelayAndLiveKitFallback(t *testing.T) {
 		if fbBody["token"] == "" || fbBody["livekit_url"] != "wss://demo.livekit.cloud" {
 			t.Fatalf("unexpected fallback body for %s: %+v", tc.role, fbBody)
 		}
+		if int(fbBody["max_duration_seconds"].(float64)) != 600 {
+			t.Fatalf("expected 600s max LiveKit duration, got %+v", fbBody)
+		}
+	}
+}
+
+func TestDashboardListForceP2PAndLiveKit10MinCapAndReconnect(t *testing.T) {
+	srv := NewServer(newTestConfig(""))
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	h := srv.Router()
+
+	host1 := obtainPoWToken(t, h, "50.0.0.1")
+	host2 := obtainPoWToken(t, h, "50.0.0.2")
+	joiner := obtainPoWToken(t, h, "50.0.0.3")
+
+	// Public Force-P2P room gets an auto-generated nice unique session name
+	c1 := doReq(t, h, http.MethodPost, "/api/session/create", host1, "https://chess.feignbird.live", "50.0.0.1", map[string]any{
+		"game_minutes":      5,
+		"increment_seconds": 3,
+		"force_p2p":         true,
+		"is_private":        false,
+	})
+	if c1.Code != http.StatusOK {
+		t.Fatalf("create1 failed: %d %s", c1.Code, c1.Body.String())
+	}
+	var b1 map[string]any
+	_ = json.Unmarshal(c1.Body.Bytes(), &b1)
+	room1 := b1["room_id"].(string)
+	name1, _ := b1["session_name"].(string)
+	if name1 == "" || b1["force_p2p"] != true || b1["livekit_available"] != false {
+		t.Fatalf("unexpected force_p2p room payload: %+v", b1)
+	}
+
+	// Private room should NOT show up on public dashboard list
+	c2 := doReq(t, h, http.MethodPost, "/api/session/create", host2, "https://chess.feignbird.live", "50.0.0.2", map[string]any{
+		"game_minutes": 10,
+		"is_private":   true,
+	})
+	if c2.Code != http.StatusOK {
+		t.Fatalf("create2 failed: %d %s", c2.Code, c2.Body.String())
+	}
+
+	listRec := doReq(t, h, http.MethodGet, "/api/session/list", joiner, "https://chess.feignbird.live", "50.0.0.3", nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list failed: %d %s", listRec.Code, listRec.Body.String())
+	}
+	var listBody struct {
+		Sessions []struct {
+			RoomID      string `json:"room_id"`
+			SessionName string `json:"session_name"`
+			ForceP2P    bool   `json:"force_p2p"`
+		} `json:"sessions"`
+	}
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listBody)
+	if len(listBody.Sessions) != 1 || listBody.Sessions[0].RoomID != room1 || !listBody.Sessions[0].ForceP2P {
+		t.Fatalf("expected only 1 public force_p2p room in dashboard, got %+v", listBody.Sessions)
+	}
+
+	// Join room1 and confirm LiveKit fallback is blocked with 403 because force_p2p=true
+	jRec := doReq(t, h, http.MethodPost, "/api/session/join", joiner, "https://chess.feignbird.live", "50.0.0.3", map[string]string{"room_id": room1})
+	if jRec.Code != http.StatusOK {
+		t.Fatalf("join room1 failed: %d %s", jRec.Code, jRec.Body.String())
+	}
+	fbBlocked := doReq(t, h, http.MethodPost, "/api/session/fallback", host1, "https://chess.feignbird.live", "50.0.0.1", map[string]string{
+		"room_id": room1,
+		"role":    "host",
+	})
+	if fbBlocked.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for LiveKit fallback on force_p2p room, got %d", fbBlocked.Code)
+	}
+
+	// Test graceful disconnect -> auto-reconnect on signaling WS
+	hdr := http.Header{"Origin": []string{"https://chess.feignbird.live"}}
+	hWS, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/signal?room_id="+room1+"&role=host&token="+host1, hdr)
+	if err != nil {
+		t.Fatalf("host ws dial failed: %v", err)
+	}
+	defer hWS.Close()
+	jWS, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/signal?room_id="+room1+"&role=joiner&token="+joiner, hdr)
+	if err != nil {
+		t.Fatalf("joiner ws dial failed: %v", err)
+	}
+
+	var m map[string]any
+	_ = hWS.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_ = hWS.ReadJSON(&m) // peer_joined
+	_ = jWS.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_ = jWS.ReadJSON(&m) // peer_ready
+
+	// Simulate sudden network drop of joiner (no "leave" message) -> host gets peer_disconnected (NOT peer_left)
+	_ = jWS.Close()
+	_ = hWS.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := hWS.ReadJSON(&m); err != nil || m["type"] != "peer_disconnected" {
+		t.Fatalf("expected peer_disconnected on network drop, got %+v err=%v", m, err)
+	}
+
+	// Same joiner reconnects seamlessly -> host gets peer_joined with reconnected=true
+	jWS2, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/signal?room_id="+room1+"&role=joiner&token="+joiner, hdr)
+	if err != nil {
+		t.Fatalf("joiner ws reconnect failed: %v", err)
+	}
+	defer jWS2.Close()
+	_ = hWS.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := hWS.ReadJSON(&m); err != nil || m["type"] != "peer_joined" || m["reconnected"] != true {
+		t.Fatalf("expected peer_joined reconnected=true, got %+v err=%v", m, err)
+	}
+
+	// Test LiveKit 10-minute cap expiration -> 410 Gone
+	srv.mu.Lock()
+	srv.rooms[room1].ForceP2P = false
+	srv.rooms[room1].LiveKitFallbackAt = time.Now().Add(-11 * time.Minute)
+	srv.mu.Unlock()
+	fbExpired := doReq(t, h, http.MethodPost, "/api/session/fallback", host1, "https://chess.feignbird.live", "50.0.0.1", map[string]string{
+		"room_id": room1,
+		"role":    "host",
+	})
+	if fbExpired.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone when 10-min LiveKit window elapsed, got %d (%s)", fbExpired.Code, fbExpired.Body.String())
 	}
 }

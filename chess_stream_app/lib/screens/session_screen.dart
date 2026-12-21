@@ -6,10 +6,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/auth_service.dart';
 import '../services/board_preferences.dart';
+import '../services/chess_ai_engine.dart';
 import '../services/chess_game_engine.dart';
 import '../services/match_transport.dart';
 import '../widgets/board_theme_sheet.dart';
-import '../widgets/bubble_button.dart';
+import '../widgets/bot_emoji_feed.dart';
 import '../widgets/speech_bubble_painter.dart';
 
 /// Optional deterministic UI state used strictly by widget & screenshot tests.
@@ -25,6 +26,7 @@ class SessionPreviewConfig {
   final bool showChessButtons;
   final ArenaBoardTheme? boardTheme;
   final cg.PieceSet? pieceSet;
+  final bool openReviewMode;
 
   const SessionPreviewConfig({
     this.mode = TransportMode.p2pDirect,
@@ -37,19 +39,24 @@ class SessionPreviewConfig {
     this.showChessButtons = true,
     this.boardTheme,
     this.pieceSet,
+    this.openReviewMode = false,
   });
 }
 
 class SessionScreen extends StatefulWidget {
   final bool isHost;
   final String roomId;
+  final String? sessionName;
   final bool livekitAvailable;
+  final bool forceP2P;
+  final int livekitMaxSeconds;
   final String playerColor;
   final int gameMinutes;
   final int incrementSeconds;
   final bool startMuted;
   final bool startCameraOff;
   final bool startChatOff;
+  final BotProfile? botProfile;
   @visibleForTesting
   final SessionPreviewConfig? previewConfig;
 
@@ -57,13 +64,17 @@ class SessionScreen extends StatefulWidget {
     super.key,
     required this.isHost,
     required this.roomId,
+    this.sessionName,
     this.livekitAvailable = false,
+    this.forceP2P = false,
+    this.livekitMaxSeconds = 600,
     required this.playerColor,
     this.gameMinutes = 10,
     this.incrementSeconds = 0,
     this.startMuted = false,
     this.startCameraOff = false,
     this.startChatOff = false,
+    this.botProfile,
     this.previewConfig,
   });
 
@@ -72,14 +83,14 @@ class SessionScreen extends StatefulWidget {
 }
 
 class _SessionScreenState extends State<SessionScreen> {
-  // Authoritative Lichess dartchess engine + Chessground controller
+  // Authoritative Lichess dartchess engine + Chessground controller + Local AI Coach/Reviewer
   final ChessGameEngine _engine = ChessGameEngine();
+  final ChessAiEngine _aiEngine = ChessAiEngine();
   late final cg.ChessboardController _boardController;
   BoardPreferences _boardPrefs = const BoardPreferences();
 
-  // Immutable match side for this player (only swaps on accepted Rematch)
+  // Immutable match side for this player (swaps on accepted Rematch)
   late dc.Side _mySide;
-  // Visual orientation (can be freely flipped without changing _mySide!)
   late dc.Side _boardOrientation;
 
   // Optional past ply inspection (null == live position)
@@ -88,50 +99,93 @@ class _SessionScreenState extends State<SessionScreen> {
   bool _isGameOver = false;
   String _gameResult = '*';
   String _gameStatusMessage = 'Waiting for opponent to join...';
+  bool _pointsAwardedForCurrentGame = false;
 
-  // Hybrid Direct P2P -> LiveKit Cloud Fallback transport
-  late final MatchTransport _transport;
+  // Metrics panel values (from user mockup!)
+  int _dailyPoints = 0;
+  int _winsVsOpponent = 0;
+  int _lossesVsOpponent = 0;
+  int _drawsVsOpponent = 0;
 
-  // Panel Visibilities
+  // Hybrid Direct P2P (24h) -> LiveKit Cloud Relay (10m cap) transport (null in Bot mode)
+  MatchTransport? _transport;
+
+  // Pause-on-disconnect elapsed timer
+  int _pausedSeconds = 0;
+  Timer? _pauseElapsedTimer;
+
+  // Bot & Coach state
+  bool get _isBotMode => widget.botProfile != null;
+  bool _botThinking = false;
+  int _lastEvalWhiteCp = 0;
+  int? _lastMateWhite;
+  String? _botLatestComment;
+  TacticalAlert? _activeAlert;
+  Timer? _alertDismissTimer;
+  dc.Move? _hintMove;
+  EngineCancelToken? _botCancel;
+
+  // Post-Match Lichess-style Engine Review & Live MultiPV Analysis
+  bool _reviewMode = false;
+  bool _reviewComputing = false;
+  int _reviewDonePlies = 0;
+  int _reviewTotalPlies = 0;
+  GameReviewSummary? _reviewSummary;
+  List<EngineLine> _liveAnalysisLines = const [];
+  bool _analyzingPosition = false;
+  EngineCancelToken? _analysisCancel;
+  EngineCancelToken? _reviewCancel;
+
+  // Panel visibilities & Popover
   bool _showOpponentFeed = true;
   bool _showLocalFeed = true;
-  bool _showChat = true;
-  bool _showChessButtons = true;
   bool _showPopover = false;
+  int _unreadChatCount = 0;
+  bool _chatSheetOpen = false;
 
-  // Millisecond clocks + wall-clock monotonic turn-start timestamp (immune to tab throttling)
+  // Millisecond clocks + wall-clock monotonic turn-start timestamp
   late int _whiteMs;
   late int _blackMs;
   int? _turnStartedAtMs;
   Timer? _chessClockTimer;
   bool _timeoutBroadcasted = false;
 
-  // Dynamic Portrait Layout heights / widths
-  double? _opponentHeight;
-  double? _bottomHeight;
-  double? _userVideoWidth;
-  double? _lastNetHeight;
-  double? _lastTotalWidth;
-
-  // Dynamic Wide Landscape (Desktop Web) column fractions
-  double _leftColFrac = 0.26;
-  double _rightColFrac = 0.25;
-  double _leftVideoSplitFrac = 0.52;
-
   // Live direct chat messages
   final List<Map<String, String>> _messages = [];
   final TextEditingController _chatInputController = TextEditingController();
   final ScrollController _moveListScroll = ScrollController();
 
+  bool get _hasClock => widget.gameMinutes > 0 || widget.incrementSeconds > 0;
   bool get _isUserWhite => _mySide == dc.Side.white;
   bool get _isWhiteTurn => _engine.turn == dc.Side.white;
   bool get _isUserTurn => _engine.turn == _mySide;
   bool get _isViewingPast => _viewingPly != null && _viewingPly! < _engine.ply;
+  int get _activePly => _viewingPly ?? _engine.ply;
+
+  bool get _opponentConnected =>
+      _isBotMode ? true : (_transport?.opponentConnected ?? false);
+  bool get _opponentPaused =>
+      !_isBotMode && (_transport?.opponentTemporarilyDisconnected ?? false);
+  bool get _isConnecting => _isBotMode ? false : !(_transport?.isReady ?? false);
+  String? get _connectionError => _isBotMode ? null : _transport?.fatalError;
+
+  bool get _micMuted => _transport?.micMuted ?? true;
+  bool get _cameraOn => _transport?.cameraOn ?? false;
+  bool get _opponentMuted => _transport?.opponentAudioMuted ?? false;
+
+  int get _viewerCount => _isBotMode ? 1 : (_opponentConnected ? 2 : 1);
+
+  int get _botAdvantageCp {
+    final botSide = _mySide.opposite;
+    return botSide == dc.Side.white ? _lastEvalWhiteCp : -_lastEvalWhiteCp;
+  }
 
   bool get _isClockRunning =>
+      _hasClock &&
       !_isGameOver &&
       !_isConnecting &&
-      _transport.opponentConnected &&
+      _opponentConnected &&
+      !_opponentPaused &&
       _engine.ply >= 1 &&
       _turnStartedAtMs != null;
 
@@ -154,17 +208,17 @@ class _SessionScreenState extends State<SessionScreen> {
   Duration get _displayWhiteTime => Duration(milliseconds: _liveWhiteMs);
   Duration get _displayBlackTime => Duration(milliseconds: _liveBlackMs);
 
-  bool get _micMuted => _transport.micMuted;
-  bool get _cameraOn => _transport.cameraOn;
-  bool get _opponentMuted => _transport.opponentAudioMuted;
-  bool get _isConnecting => !_transport.isReady;
-  String? get _connectionError => _transport.fatalError;
+  String get _displayTitle {
+    if (_isBotMode) {
+      return '${widget.botProfile!.name} (${widget.botProfile!.rating})';
+    }
+    final name = widget.sessionName?.trim() ?? '';
+    return name.isNotEmpty ? name : widget.roomId;
+  }
 
   @override
   void initState() {
     super.initState();
-    _showChat = !widget.startChatOff;
-
     _mySide = widget.playerColor.toLowerCase() == 'white'
         ? dc.Side.white
         : dc.Side.black;
@@ -174,46 +228,85 @@ class _SessionScreenState extends State<SessionScreen> {
     _whiteMs = initialMs;
     _blackMs = initialMs;
 
-    _transport = MatchTransport(
-      roomId: widget.roomId,
-      isHost: widget.isHost,
-      livekitAvailable: widget.livekitAvailable,
-      startCameraOff: widget.startCameraOff,
-      startMuted: widget.startMuted,
-      onStateChanged: () {
-        if (!mounted) return;
-        setState(() {
-          _refreshStatusMessage();
-          _syncBoardController(animate: false);
-        });
-      },
-      onDataReceived: _handleIncomingPacket,
-      onNotice: (msg) {
-        if (mounted) _showActionNotification(msg);
-      },
-      onError: (msg) {
-        if (mounted) _showErrorSnackBar(msg);
-      },
-      onOpponentLeft: () {
-        if (!mounted) return;
-        _freezeClocks();
-        setState(() {
-          _refreshStatusMessage();
-          _syncBoardController(animate: false, resetPremove: true);
-        });
-        _showErrorSnackBar('Opponent left the match.');
-      },
-      onPeerReady: _onPeerReady,
-    );
+    if (!_isBotMode) {
+      _transport = MatchTransport(
+        roomId: widget.roomId,
+        isHost: widget.isHost,
+        livekitAvailable: widget.livekitAvailable,
+        forceP2P: widget.forceP2P,
+        livekitMaxSeconds: widget.livekitMaxSeconds,
+        startCameraOff: widget.startCameraOff,
+        startMuted: widget.startMuted,
+        onStateChanged: () {
+          if (!mounted) return;
+          setState(() {
+            _refreshStatusMessage();
+            _syncBoardController(animate: false);
+          });
+        },
+        onDataReceived: _handleIncomingPacket,
+        onNotice: (msg) {
+          if (mounted) _showActionNotification(msg);
+        },
+        onError: (msg) {
+          if (mounted) _showErrorSnackBar(msg);
+        },
+        onOpponentPaused: (reason) {
+          if (!mounted) return;
+          _freezeClocks();
+          _startPauseCounter();
+          setState(() {
+            _refreshStatusMessage();
+            _syncBoardController(animate: false, resetPremove: true);
+          });
+          _showActionNotification('Game paused — $reason');
+        },
+        onOpponentResumed: () {
+          if (!mounted) return;
+          _stopPauseCounter();
+          if (_engine.ply >= 1 && !_isGameOver) {
+            _turnStartedAtMs = DateTime.now().millisecondsSinceEpoch;
+          }
+          setState(() {
+            _refreshStatusMessage();
+            _syncBoardController(animate: false);
+          });
+        },
+        onOpponentLeft: () {
+          if (!mounted) return;
+          _freezeClocks();
+          _stopPauseCounter();
+          setState(() {
+            _refreshStatusMessage();
+            _syncBoardController(animate: false, resetPremove: true);
+          });
+          _showErrorSnackBar('Opponent left the match.');
+        },
+        onLiveKitExpired: () {
+          if (!mounted) return;
+          _freezeClocks();
+          _startPauseCounter();
+          setState(() {
+            _refreshStatusMessage();
+          });
+          _showActionNotification(
+            '10-minute LiveKit Relay finished — retrying free 24h Direct P2P!',
+          );
+        },
+        onPeerReady: _onPeerReady,
+      );
+    }
 
     final preview = widget.previewConfig;
     if (preview != null) {
-      _transport.isReady = true;
-      _transport.mode = preview.mode;
-      _transport.opponentConnected = preview.opponentConnected;
-      _transport.opponentEverJoined = preview.opponentConnected;
+      if (_transport != null) {
+        _transport!.isReady = true;
+        _transport!.mode = preview.mode;
+        _transport!.opponentConnected = preview.opponentConnected;
+        _transport!.opponentEverJoined = preview.opponentConnected;
+      }
       _showPopover = preview.showPopover;
-      _showChessButtons = preview.showChessButtons;
+      _reviewMode = preview.openReviewMode;
       _boardPrefs = BoardPreferences(
         theme: preview.boardTheme ?? ArenaBoardTheme.brown,
         pieceSet: preview.pieceSet ?? cg.PieceSet.cburnett,
@@ -223,6 +316,7 @@ class _SessionScreenState extends State<SessionScreen> {
       if (preview.messages.isNotEmpty) _messages.addAll(preview.messages);
       if (preview.initialPgn != null && preview.initialPgn!.isNotEmpty) {
         _engine.loadFromSanString(preview.initialPgn!);
+        _lastEvalWhiteCp = _aiEngine.evaluateWhiteCp(_engine.position);
         if (preview.opponentConnected && _engine.ply >= 1) {
           _turnStartedAtMs = DateTime.now().millisecondsSinceEpoch;
         }
@@ -234,10 +328,16 @@ class _SessionScreenState extends State<SessionScreen> {
 
     _refreshStatusMessage();
     _boardController = cg.ChessboardController(game: _buildGameData());
-    unawaited(_loadBoardPrefs());
-    unawaited(_transport.start());
+    unawaited(_loadInitialPrefsAndMetrics());
+    if (_transport != null) {
+      unawaited(_transport!.start());
+    } else if (_isBotMode) {
+      _botLatestComment = 'Ready when you are! Good luck!';
+      if (!_isUserTurn) {
+        unawaited(_triggerBotTurn());
+      }
+    }
 
-    // 200ms UI clock refresh using wall-clock deltas (drift-free across background tabs)
     _chessClockTimer = Timer.periodic(const Duration(milliseconds: 200), (_) {
       if (!mounted || !_isClockRunning) return;
       final wMs = _liveWhiteMs;
@@ -245,21 +345,116 @@ class _SessionScreenState extends State<SessionScreen> {
       setState(() {
         if (_isWhiteTurn && wMs <= 0) {
           _whiteMs = 0;
-          _declareTimeout('white', broadcast: true);
+          _declareTimeout('white', broadcast: !_isBotMode);
         } else if (!_isWhiteTurn && bMs <= 0) {
           _blackMs = 0;
-          _declareTimeout('black', broadcast: true);
+          _declareTimeout('black', broadcast: !_isBotMode);
         }
       });
     });
   }
 
-  Future<void> _loadBoardPrefs() async {
+  Future<void> _loadInitialPrefsAndMetrics() async {
     final loaded = await BoardPreferences.load();
+    final daily = await DailyPointsStore.loadToday();
     if (!mounted) return;
     setState(() {
       _boardPrefs = loaded;
+      _dailyPoints = daily.points;
     });
+  }
+
+  void _startPauseCounter() {
+    _pauseElapsedTimer?.cancel();
+    _pausedSeconds = 0;
+    _pauseElapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(() => _pausedSeconds++);
+    });
+  }
+
+  void _stopPauseCounter() {
+    _pauseElapsedTimer?.cancel();
+    _pauseElapsedTimer = null;
+    _pausedSeconds = 0;
+  }
+
+  Set<cg.Shape> _buildBoardShapes() {
+    final shapes = <cg.Shape>{};
+
+    // Coach Hint arrow
+    if (_hintMove is dc.NormalMove && !_isViewingPast && !_isGameOver) {
+      final m = _hintMove as dc.NormalMove;
+      shapes.add(
+        cg.Arrow(
+          color: const Color(0xCC22C55E),
+          orig: m.from,
+          dest: m.to,
+          scale: 1.0,
+        ),
+      );
+    }
+
+    // Active tactical alert highlight arrow
+    if (_activeAlert?.highlightMove is dc.NormalMove &&
+        _boardPrefs.showBestMoveArrows &&
+        !_reviewMode) {
+      final m = _activeAlert!.highlightMove as dc.NormalMove;
+      shapes.add(
+        cg.Arrow(
+          color: _activeAlert!.color.withValues(alpha: 0.72),
+          orig: m.from,
+          dest: m.to,
+          scale: 0.92,
+        ),
+      );
+    }
+
+    // Engine Review arrows: Green = Engine Best Move, Red/Orange = Mistake/Blunder played
+    if (_reviewMode && _boardPrefs.showBestMoveArrows) {
+      final entry = _reviewSummary?.entryForPly(_activePly);
+      if (entry != null &&
+          entry.bestMove is dc.NormalMove &&
+          entry.bestMove!.uci != entry.playedMove.uci &&
+          (entry.classification == MoveClassification.inaccuracy ||
+              entry.classification == MoveClassification.mistake ||
+              entry.classification == MoveClassification.blunder)) {
+        final played = entry.playedMove as dc.NormalMove;
+        shapes.add(
+          cg.Arrow(
+            color: entry.classification.color.withValues(alpha: 0.72),
+            orig: played.from,
+            dest: played.to,
+            scale: 0.85,
+          ),
+        );
+      }
+      // Show top MultiPV best move for current position
+      if (_liveAnalysisLines.isNotEmpty &&
+          _liveAnalysisLines.first.firstMove is dc.NormalMove) {
+        final best = _liveAnalysisLines.first.firstMove as dc.NormalMove;
+        shapes.add(
+          cg.Arrow(
+            color: const Color(0xCC22C55E),
+            orig: best.from,
+            dest: best.to,
+            scale: 1.0,
+          ),
+        );
+      } else if (entry?.bestMove is dc.NormalMove) {
+        final best = entry!.bestMove as dc.NormalMove;
+        shapes.add(
+          cg.Arrow(
+            color: const Color(0xCC22C55E),
+            orig: best.from,
+            dest: best.to,
+            scale: 1.0,
+          ),
+        );
+      }
+    }
+
+    return shapes;
   }
 
   cg.GameData _buildGameData() {
@@ -269,9 +464,8 @@ class _SessionScreenState extends State<SessionScreen> {
     final dc.Move? shownLast =
         inspecting ? _engine.moveAtPly(_viewingPly!) : _engine.lastMove;
 
-    // Strictly lock interaction: ONLY this player's own side when live & connected!
     final cg.PlayerSide allowedSide =
-        (!_transport.opponentConnected || _isGameOver || inspecting)
+        (!_opponentConnected || _opponentPaused || _isGameOver || inspecting || _botThinking)
             ? cg.PlayerSide.none
             : (_mySide == dc.Side.white
                 ? cg.PlayerSide.white
@@ -310,6 +504,7 @@ class _SessionScreenState extends State<SessionScreen> {
 
   void _onPeerReady() {
     if (!mounted) return;
+    _stopPauseCounter();
     if (_engine.ply >= 1 && !_isGameOver && _turnStartedAtMs == null) {
       _turnStartedAtMs = DateTime.now().millisecondsSinceEpoch;
     }
@@ -317,7 +512,6 @@ class _SessionScreenState extends State<SessionScreen> {
       _refreshStatusMessage();
       _syncBoardController(animate: false);
     });
-    // Reconcile board + clocks on initial P2P connect or mid-game LiveKit switch
     unawaited(_sendDataPacket({
       'type': 'sync_request',
       'ply': _engine.ply,
@@ -335,6 +529,28 @@ class _SessionScreenState extends State<SessionScreen> {
     _turnStartedAtMs = null;
   }
 
+  void _recordMatchOutcome({required bool? userWon}) {
+    if (_pointsAwardedForCurrentGame) return;
+    _pointsAwardedForCurrentGame = true;
+    int deltaPts;
+    if (userWon == true) {
+      _winsVsOpponent++;
+      deltaPts = _isBotMode ? 12 : 15;
+    } else if (userWon == false) {
+      _lossesVsOpponent++;
+      deltaPts = 3;
+    } else {
+      _drawsVsOpponent++;
+      deltaPts = 7;
+    }
+    unawaited(
+      DailyPointsStore.addPoints(deltaPts, isWin: userWon == true).then((res) {
+        if (!mounted) return;
+        setState(() => _dailyPoints = res.points);
+      }),
+    );
+  }
+
   void _declareTimeout(String loserColor, {required bool broadcast}) {
     _isGameOver = true;
     _turnStartedAtMs = null;
@@ -349,6 +565,7 @@ class _SessionScreenState extends State<SessionScreen> {
     _gameStatusMessage = userLost
         ? 'Opponent wins (You ran out of time)'
         : 'You win (Opponent ran out of time)';
+    _recordMatchOutcome(userWon: !userLost);
     _syncBoardController(animate: false, resetPremove: true);
     if (broadcast && !_timeoutBroadcasted) {
       _timeoutBroadcasted = true;
@@ -367,17 +584,26 @@ class _SessionScreenState extends State<SessionScreen> {
       _isGameOver = true;
       _freezeClocks();
       if (_engine.position.isCheckmate) {
-        _gameResult = _engine.turn == dc.Side.white ? '0-1' : '1-0';
+        final whiteWon = _engine.turn == dc.Side.black;
+        _gameResult = whiteWon ? '1-0' : '0-1';
+        _recordMatchOutcome(userWon: whiteWon == _isUserWhite);
       } else {
         _gameResult = '1/2-1/2';
+        _recordMatchOutcome(userWon: null);
       }
       _gameStatusMessage = _engine.gameOverMessage ?? 'Game Over';
       return;
     }
 
-    if (!_transport.opponentConnected) {
-      _gameStatusMessage = _transport.opponentEverJoined
-          ? 'Opponent disconnected — waiting...'
+    if (_opponentPaused) {
+      _gameStatusMessage =
+          _transport?.pauseReason ?? 'Game paused — reconnecting...';
+      return;
+    }
+
+    if (!_opponentConnected) {
+      _gameStatusMessage = (_transport?.opponentEverJoined ?? false)
+          ? 'Opponent left — waiting...'
           : 'Waiting for opponent to join...';
       return;
     }
@@ -387,11 +613,32 @@ class _SessionScreenState extends State<SessionScreen> {
       return;
     }
 
+    if (_botThinking) {
+      _gameStatusMessage = '${widget.botProfile!.name} is thinking...';
+      return;
+    }
+
     final turnColor = _isWhiteTurn ? 'White' : 'Black';
     final checkSuffix = _engine.isCheck ? ' · Check!' : '';
     _gameStatusMessage = _isUserTurn
         ? 'Your turn ($turnColor)$checkSuffix'
-        : "Opponent's turn ($turnColor)$checkSuffix";
+        : "${_isBotMode ? widget.botProfile!.name : 'Opponent'}'s turn ($turnColor)$checkSuffix";
+  }
+
+  void _showTacticalPopup(TacticalAlert alert) {
+    if (!_boardPrefs.showTacticalPopups && alert.emoji != '💡') return;
+    _alertDismissTimer?.cancel();
+    setState(() {
+      _activeAlert = alert;
+      if (_isBotMode) {
+        _botLatestComment = '${alert.emoji} ${alert.message}';
+      }
+    });
+    _alertDismissTimer = Timer(const Duration(seconds: 6), () {
+      if (mounted) {
+        setState(() => _activeAlert = null);
+      }
+    });
   }
 
   void _sendSyncState() {
@@ -409,9 +656,21 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   void _resetForRematch({required bool swapColors}) {
+    _botCancel?.cancel();
+    _analysisCancel?.cancel();
+    _reviewCancel?.cancel();
     _engine.reset();
     _viewingPly = null;
     _isGameOver = false;
+    _pointsAwardedForCurrentGame = false;
+    _reviewMode = false;
+    _reviewComputing = false;
+    _reviewSummary = null;
+    _liveAnalysisLines = const [];
+    _hintMove = null;
+    _activeAlert = null;
+    _lastEvalWhiteCp = 0;
+    _lastMateWhite = null;
     _gameResult = '*';
     _timeoutBroadcasted = false;
     final initialMs = widget.gameMinutes * 60 * 1000;
@@ -425,15 +684,23 @@ class _SessionScreenState extends State<SessionScreen> {
     _boardController.clearDrawnShapes();
     _refreshStatusMessage();
     _syncBoardController(animate: false, resetPremove: true);
+    if (_isBotMode && !_isUserTurn) {
+      unawaited(_triggerBotTurn());
+    }
   }
 
   @override
   void dispose() {
-    if (widget.previewConfig == null) {
-      if (widget.isHost && !_transport.opponentEverJoined) {
+    _botCancel?.cancel();
+    _analysisCancel?.cancel();
+    _reviewCancel?.cancel();
+    _alertDismissTimer?.cancel();
+    _pauseElapsedTimer?.cancel();
+    if (widget.previewConfig == null && _transport != null) {
+      if (widget.isHost && !_transport!.opponentEverJoined) {
         unawaited(AuthService.leaveRoom(widget.roomId));
       }
-      unawaited(_transport.dispose());
+      unawaited(_transport!.dispose());
     }
     _chessClockTimer?.cancel();
     _chatInputController.dispose();
@@ -442,14 +709,14 @@ class _SessionScreenState extends State<SessionScreen> {
     super.dispose();
   }
 
-  /// Called by Lichess `Chessboard` ONLY after the local player completes a legal move.
   void _onBoardMove(dc.Move move, {bool? viaDragAndDrop}) {
     if (!mounted) return;
-    // Belt-and-suspenders guard: strictly verify it is our turn and live
     if (_isGameOver ||
-        !_transport.opponentConnected ||
+        !_opponentConnected ||
+        _opponentPaused ||
         _isViewingPast ||
-        !_isUserTurn) {
+        !_isUserTurn ||
+        _botThinking) {
       _syncBoardController(animate: false, resetPremove: true);
       return;
     }
@@ -457,10 +724,12 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   void _executeLocalMove(dc.Move move) {
+    final dc.Position beforePos = _engine.position;
+    final int evalBefore = _lastEvalWhiteCp;
     final bool movingWhite = _engine.turn == dc.Side.white;
     final int prevPly = _engine.ply;
     final int nowMs = DateTime.now().millisecondsSinceEpoch;
-    final int elapsedMs = (prevPly >= 1 && _turnStartedAtMs != null)
+    final int elapsedMs = (_hasClock && prevPly >= 1 && _turnStartedAtMs != null)
         ? max(0, nowMs - _turnStartedAtMs!)
         : 0;
     final int incMs = widget.incrementSeconds * 1000;
@@ -471,13 +740,19 @@ class _SessionScreenState extends State<SessionScreen> {
       return;
     }
 
-    if (movingWhite) {
-      _whiteMs = max(0, _whiteMs - elapsedMs) + (prevPly >= 1 ? incMs : 0);
-    } else {
-      _blackMs = max(0, _blackMs - elapsedMs) + incMs;
+    if (_hasClock) {
+      if (movingWhite) {
+        _whiteMs = max(0, _whiteMs - elapsedMs) + (prevPly >= 1 ? incMs : 0);
+      } else {
+        _blackMs = max(0, _blackMs - elapsedMs) + incMs;
+      }
+      _turnStartedAtMs = _engine.isGameOver ? null : nowMs;
     }
-    _turnStartedAtMs = _engine.isGameOver ? null : nowMs;
+
     _viewingPly = null;
+    _hintMove = null;
+    final int evalAfter = _aiEngine.evaluateWhiteCp(_engine.position);
+    _lastEvalWhiteCp = evalAfter;
 
     setState(() {
       _refreshStatusMessage();
@@ -485,11 +760,29 @@ class _SessionScreenState extends State<SessionScreen> {
     });
     _scrollMoveListToEnd();
 
-    // Send UCI + FEN + full UCI history + millisecond clocks
+    if (_isBotMode) {
+      final alert = _aiEngine.detectTacticalAlert(
+        beforePos: beforePos,
+        afterPos: _engine.position,
+        lastMove: move,
+        lastSan: record.san,
+        uciHistory: _engine.uciHistory,
+        humanSide: _mySide,
+        evalBeforeWhiteCp: evalBefore,
+        evalAfterWhiteCp: evalAfter,
+      );
+      if (alert != null) _showTacticalPopup(alert);
+      if (!_isGameOver) {
+        unawaited(_triggerBotTurn());
+      }
+      return;
+    }
+
     final fromSq = move is dc.NormalMove ? move.from.name : '';
     final toSq = move is dc.NormalMove ? move.to.name : '';
-    final promoStr =
-        move is dc.NormalMove && move.promotion != null ? move.promotion!.letter : '';
+    final promoStr = move is dc.NormalMove && move.promotion != null
+        ? move.promotion!.letter
+        : '';
 
     unawaited(_sendDataPacket({
       'type': 'move',
@@ -505,18 +798,220 @@ class _SessionScreenState extends State<SessionScreen> {
     }));
   }
 
+  Future<void> _triggerBotTurn() async {
+    if (!_isBotMode || _isGameOver || _isUserTurn || _botThinking) return;
+    _botCancel?.cancel();
+    final cancel = EngineCancelToken();
+    _botCancel = cancel;
+
+    setState(() {
+      _botThinking = true;
+      _refreshStatusMessage();
+      _syncBoardController(animate: false);
+    });
+
+    // Brief natural thinking delay so the emoji feed feels alive
+    final startTs = DateTime.now().millisecondsSinceEpoch;
+    final beforePos = _engine.position;
+    final evalBefore = _lastEvalWhiteCp;
+
+    final result = await _aiEngine.chooseBotMove(
+      beforePos,
+      widget.botProfile!,
+      cancel: cancel,
+    );
+    if (!mounted || cancel.isCancelled || _isGameOver) return;
+
+    final elapsed = DateTime.now().millisecondsSinceEpoch - startTs;
+    if (elapsed < 380) {
+      await Future.delayed(Duration(milliseconds: 380 - elapsed));
+    }
+    if (!mounted || cancel.isCancelled || _isGameOver) return;
+
+    if (result == null) {
+      setState(() {
+        _botThinking = false;
+        _refreshStatusMessage();
+        _syncBoardController(animate: false);
+      });
+      return;
+    }
+
+    final movingWhite = _engine.turn == dc.Side.white;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final moveElapsed = (_hasClock && _turnStartedAtMs != null)
+        ? max(0, nowMs - _turnStartedAtMs!)
+        : 0;
+    final incMs = widget.incrementSeconds * 1000;
+
+    final rec = _engine.playMove(result.move);
+    if (rec == null) {
+      setState(() => _botThinking = false);
+      return;
+    }
+
+    if (_hasClock) {
+      if (movingWhite) {
+        _whiteMs = max(0, _whiteMs - moveElapsed) + incMs;
+      } else {
+        _blackMs = max(0, _blackMs - moveElapsed) + incMs;
+      }
+      _turnStartedAtMs = _engine.isGameOver ? null : nowMs;
+    }
+
+    _lastEvalWhiteCp = result.evalWhiteCp;
+    _lastMateWhite =
+        result.lines.isNotEmpty ? result.lines.first.mateInWhite : null;
+
+    setState(() {
+      _botThinking = false;
+      _viewingPly = null;
+      _refreshStatusMessage();
+      _syncBoardController(animate: true, resetPremove: _isGameOver);
+    });
+    _scrollMoveListToEnd();
+
+    final alert = _aiEngine.detectTacticalAlert(
+      beforePos: beforePos,
+      afterPos: _engine.position,
+      lastMove: result.move,
+      lastSan: rec.san,
+      uciHistory: _engine.uciHistory,
+      humanSide: _mySide,
+      evalBeforeWhiteCp: evalBefore,
+      evalAfterWhiteCp: result.evalWhiteCp,
+    );
+    if (alert != null) {
+      _showTacticalPopup(alert);
+    } else {
+      final mood = BotMood.fromAdvantage(_botAdvantageCp);
+      setState(() {
+        _botLatestComment = 'Played ${rec.san} · ${mood.label}';
+      });
+    }
+
+    if (!_isGameOver) {
+      _tryExecuteQueuedPremove();
+    }
+  }
+
+  Future<void> _requestHint() async {
+    if (_isGameOver || !_isUserTurn || _botThinking) {
+      _showActionNotification('Hints are available on your turn!');
+      return;
+    }
+    _showActionNotification('Thinking of the strongest move...');
+    final hint = await _aiEngine.computeHint(
+      _engine.position,
+      depth: _boardPrefs.engineDepth.clamp(2, 4),
+    );
+    if (!mounted || hint == null) return;
+    setState(() {
+      _hintMove = hint.line.firstMove;
+    });
+    _showTacticalPopup(hint.alert);
+  }
+
+  /// Opens Lichess-style Post-Match / Live Engine Review (works in BOTH PvP & Bot!).
+  Future<void> _openEngineReview() async {
+    setState(() {
+      _reviewMode = true;
+      _viewingPly = _engine.ply;
+    });
+    unawaited(_analyzeCurrentPly());
+
+    if (_engine.history.isNotEmpty && _reviewSummary == null && !_reviewComputing) {
+      _reviewCancel?.cancel();
+      final cancel = EngineCancelToken();
+      _reviewCancel = cancel;
+      setState(() {
+        _reviewComputing = true;
+        _reviewDonePlies = 0;
+        _reviewTotalPlies = _engine.history.length;
+      });
+      final summary = await _aiEngine.reviewFullGame(
+        _engine.history,
+        depth: _boardPrefs.engineDepth.clamp(2, 4),
+        onProgress: (done, total) {
+          if (mounted && !cancel.isCancelled) {
+            setState(() {
+              _reviewDonePlies = done;
+              _reviewTotalPlies = total;
+            });
+          }
+        },
+        cancel: cancel,
+      );
+      if (!mounted || cancel.isCancelled) return;
+      setState(() {
+        _reviewComputing = false;
+        _reviewSummary = summary;
+      });
+    }
+  }
+
+  Future<void> _analyzeCurrentPly() async {
+    if (!_reviewMode) return;
+    _analysisCancel?.cancel();
+    final cancel = EngineCancelToken();
+    _analysisCancel = cancel;
+
+    final pos = _engine.positionAtPly(_activePly);
+    setState(() {
+      _analyzingPosition = true;
+      _liveAnalysisLines = const [];
+    });
+
+    final lines = await _aiEngine.analyzePositionMultiPv(
+      pos,
+      depth: _boardPrefs.engineDepth,
+      multiPv: _boardPrefs.engineMultiPv,
+      cancel: cancel,
+    );
+    if (!mounted || cancel.isCancelled) return;
+    setState(() {
+      _analyzingPosition = false;
+      _liveAnalysisLines = lines;
+      if (lines.isNotEmpty) {
+        _lastEvalWhiteCp = lines.first.scoreWhiteCp;
+        _lastMateWhite = lines.first.mateInWhite;
+      }
+    });
+  }
+
+  void _jumpToPly(int targetPly) {
+    final clamped = targetPly.clamp(0, _engine.ply);
+    setState(() {
+      _viewingPly = (clamped == _engine.ply && !_reviewMode) ? null : clamped;
+      _refreshStatusMessage();
+      _syncBoardController(animate: false, resetPremove: true);
+      final entry = _reviewSummary?.entryForPly(clamped);
+      if (entry != null) {
+        _lastEvalWhiteCp = entry.evalAfterWhiteCp;
+        _lastMateWhite = null;
+      }
+    });
+    if (_reviewMode) {
+      unawaited(_analyzeCurrentPly());
+    }
+  }
+
   void _tryExecuteQueuedPremove() {
     final premove = _boardController.premove;
-    if (premove == null || _isGameOver || !_transport.opponentConnected || !_isUserTurn) {
+    if (premove == null ||
+        _isGameOver ||
+        !_opponentConnected ||
+        _opponentPaused ||
+        !_isUserTurn) {
       return;
     }
     _boardController.premove = null;
 
-    // Auto-promote to Queen on premove if pawn reaches backrank without promotion role
     dc.Move candidate = premove;
     if (premove is dc.NormalMove && premove.promotion == null) {
       final piece = _engine.position.board.pieceAt(premove.from);
-      final isBackRank = premove.to.rank == dc.Rank.first || premove.to.rank == dc.Rank.eighth;
+      final isBackRank = premove.to.rank == dc.Rank.first ||
+          premove.to.rank == dc.Rank.eighth;
       if (piece?.role == dc.Role.pawn && isBackRank) {
         candidate = dc.NormalMove(
           from: premove.from,
@@ -541,11 +1036,13 @@ class _SessionScreenState extends State<SessionScreen> {
       final type = json['type'];
 
       if (type == 'move') {
-        final int incomingPly = (json['ply'] as num?)?.toInt() ?? (_engine.ply + 1);
+        final int incomingPly =
+            (json['ply'] as num?)?.toInt() ?? (_engine.ply + 1);
         final String? uci = json['uci'] as String?;
         final String? from = json['from'] as String?;
         final String? to = json['to'] as String?;
-        final String promo = (json['promotion'] as String? ?? '').trim().toLowerCase();
+        final String promo =
+            (json['promotion'] as String? ?? '').trim().toLowerCase();
         final String? fen = json['fen'] as String?;
         final List<String> uciHist = (json['uci_history'] as List<dynamic>?)
                 ?.map((e) => e.toString())
@@ -554,7 +1051,6 @@ class _SessionScreenState extends State<SessionScreen> {
         final int? incomingWhiteMs = (json['white_ms'] as num?)?.toInt();
         final int? incomingBlackMs = (json['black_ms'] as num?)?.toInt();
 
-        // Ignore duplicate/stale moves
         if (incomingPly <= _engine.ply) return;
 
         bool applied = false;
@@ -570,17 +1066,20 @@ class _SessionScreenState extends State<SessionScreen> {
           }
         }
 
-        // Self-heal from authoritative history/FEN if a packet was missed or diverged
         if (!applied) {
           if (uciHist.isNotEmpty) {
             _engine.loadFromUciHistory(uciHist, fallbackFen: fen);
           } else if (fen != null && fen.isNotEmpty) {
             _engine.loadFen(fen);
           } else {
-            unawaited(_sendDataPacket({'type': 'sync_request', 'ply': _engine.ply}));
+            unawaited(
+              _sendDataPacket({'type': 'sync_request', 'ply': _engine.ply}),
+            );
             return;
           }
         }
+
+        _lastEvalWhiteCp = _aiEngine.evaluateWhiteCp(_engine.position);
 
         setState(() {
           _viewingPly = null;
@@ -593,7 +1092,6 @@ class _SessionScreenState extends State<SessionScreen> {
         });
         _scrollMoveListToEnd();
 
-        // Immediately fire any valid queued premove!
         if (!_isGameOver) {
           _tryExecuteQueuedPremove();
         }
@@ -617,8 +1115,7 @@ class _SessionScreenState extends State<SessionScreen> {
         final String? peerStatus = json['status'] as String?;
         final String? peerResult = json['result'] as String?;
 
-        final bool shouldAdoptBoard =
-            peerPly > _engine.ply ||
+        final bool shouldAdoptBoard = peerPly > _engine.ply ||
             (peerPly == _engine.ply &&
                 fen != null &&
                 fen.isNotEmpty &&
@@ -647,8 +1144,9 @@ class _SessionScreenState extends State<SessionScreen> {
                 _gameStatusMessage = peerStatus;
               }
             } else {
-              _turnStartedAtMs =
-                  _engine.ply >= 1 ? DateTime.now().millisecondsSinceEpoch : null;
+              _turnStartedAtMs = _engine.ply >= 1
+                  ? DateTime.now().millisecondsSinceEpoch
+                  : null;
               _refreshStatusMessage();
             }
             _syncBoardController(animate: false, resetPremove: true);
@@ -659,6 +1157,7 @@ class _SessionScreenState extends State<SessionScreen> {
         if (message is String) {
           setState(() {
             _messages.add({'user': 'Opponent', 'msg': message});
+            if (!_chatSheetOpen) _unreadChatCount++;
           });
         }
       } else if (type == 'action') {
@@ -669,15 +1168,14 @@ class _SessionScreenState extends State<SessionScreen> {
             _isGameOver = true;
             _gameResult = _isUserWhite ? '1-0' : '0-1';
             _gameStatusMessage = 'You win (Opponent resigned)';
+            _recordMatchOutcome(userWon: true);
             _syncBoardController(animate: false, resetPremove: true);
           });
           _showActionNotification('Opponent resigned. You win!');
         } else if (action == 'timeout') {
           final loser = json['loser'] as String?;
           if (loser == 'white' || loser == 'black') {
-            setState(() {
-              _declareTimeout(loser!, broadcast: false);
-            });
+            setState(() => _declareTimeout(loser!, broadcast: false));
           }
         } else if (action == 'draw_offer') {
           if (!_isGameOver) _showReceiveDrawOfferDialog();
@@ -687,6 +1185,7 @@ class _SessionScreenState extends State<SessionScreen> {
             _isGameOver = true;
             _gameResult = '1/2-1/2';
             _gameStatusMessage = 'Game Drawn (Agreement)';
+            _recordMatchOutcome(userWon: null);
             _syncBoardController(animate: false, resetPremove: true);
           });
           _showActionNotification('Draw offer accepted. Game Drawn.');
@@ -695,9 +1194,7 @@ class _SessionScreenState extends State<SessionScreen> {
         } else if (action == 'rematch_offer') {
           _showReceiveRematchDialog();
         } else if (action == 'rematch_accept') {
-          setState(() {
-            _resetForRematch(swapColors: true);
-          });
+          setState(() => _resetForRematch(swapColors: true));
           _showActionNotification(
             'Rematch started! You are now ${_isUserWhite ? "WHITE" : "BLACK"}.',
           );
@@ -709,7 +1206,7 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   Future<void> _sendDataPacket(Map<String, dynamic> data) async {
-    await _transport.sendData(data);
+    await _transport?.sendData(data);
   }
 
   void _sendAction(String action) {
@@ -725,24 +1222,44 @@ class _SessionScreenState extends State<SessionScreen> {
       _chatInputController.clear();
     });
 
+    if (_isBotMode) {
+      final mood = BotMood.fromAdvantage(_botAdvantageCp);
+      Future.delayed(const Duration(milliseconds: 450), () {
+        if (!mounted) return;
+        setState(() {
+          _messages.add({
+            'user': widget.botProfile!.name,
+            'msg': '${mood.emoji} ${mood.label}! Try tapping 💡 Hint if you want a tip.',
+          });
+        });
+      });
+      return;
+    }
+
     unawaited(_sendDataPacket({'type': 'chat', 'message': text}));
   }
 
   Future<void> _copyPgn() async {
     final pgn = _engine.exportPgn(
-      whiteName: _isUserWhite ? 'You' : 'Opponent',
-      blackName: _isUserWhite ? 'Opponent' : 'You',
+      whiteName: _isUserWhite
+          ? 'You'
+          : (_isBotMode ? widget.botProfile!.name : 'Opponent'),
+      blackName: _isUserWhite
+          ? (_isBotMode ? widget.botProfile!.name : 'Opponent')
+          : 'You',
       minutes: widget.gameMinutes,
       incrementSeconds: widget.incrementSeconds,
       result: _gameResult,
     );
     await Clipboard.setData(ClipboardData(text: pgn));
     if (mounted) {
-      _showActionNotification('PGN copied! Paste into lichess.org/paste to analyze.');
+      _showActionNotification(
+        'PGN copied! You can also analyze right here with Engine Review.',
+      );
     }
   }
 
-  void _openBoardThemeSheet() {
+  void _openBoardThemeSheet({bool focusEngine = false}) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -751,13 +1268,19 @@ class _SessionScreenState extends State<SessionScreen> {
         heightFactor: 1.0,
         child: BoardThemeSheet(
           initial: _boardPrefs,
+          focusEngineSection: focusEngine,
           onChanged: (next) {
+            final engineChanged = next.engineDepth != _boardPrefs.engineDepth ||
+                next.engineMultiPv != _boardPrefs.engineMultiPv;
             setState(() {
               _boardPrefs = next;
               if (!next.enablePremoves) {
                 _boardController.premove = null;
               }
             });
+            if (engineChanged && _reviewMode) {
+              unawaited(_analyzeCurrentPly());
+            }
           },
         ),
       ),
@@ -765,6 +1288,7 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   void _showActionNotification(String msg) {
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(msg),
@@ -775,6 +1299,7 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   void _showErrorSnackBar(String message) {
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
@@ -805,17 +1330,18 @@ class _SessionScreenState extends State<SessionScreen> {
           ElevatedButton(
             onPressed: () {
               Navigator.pop(context);
-              _freezeClocks();
               _sendAction('draw_accept');
+              _freezeClocks();
               setState(() {
                 _isGameOver = true;
                 _gameResult = '1/2-1/2';
                 _gameStatusMessage = 'Game Drawn (Agreement)';
+                _recordMatchOutcome(userWon: null);
                 _syncBoardController(animate: false, resetPremove: true);
               });
             },
             style: ElevatedButton.styleFrom(backgroundColor: Colors.green),
-            child: const Text('Accept', style: TextStyle(color: Colors.white)),
+            child: const Text('Accept Draw'),
           ),
         ],
       ),
@@ -829,7 +1355,7 @@ class _SessionScreenState extends State<SessionScreen> {
         backgroundColor: const Color(0xFF1E293B),
         title: const Text('Rematch Challenge', style: TextStyle(color: Colors.white)),
         content: const Text(
-          'Your opponent wants a rematch with colors swapped. Ready for Game 2?',
+          'Your opponent wants a rematch with swapped colors. Ready?',
           style: TextStyle(color: Color(0xFF94A3B8)),
         ),
         actions: [
@@ -844,12 +1370,10 @@ class _SessionScreenState extends State<SessionScreen> {
             onPressed: () {
               Navigator.pop(context);
               _sendAction('rematch_accept');
-              setState(() {
-                _resetForRematch(swapColors: true);
-              });
+              setState(() => _resetForRematch(swapColors: true));
             },
             style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF7C3AED)),
-            child: const Text('Accept Rematch', style: TextStyle(color: Colors.white)),
+            child: const Text('Accept Rematch'),
           ),
         ],
       ),
@@ -862,29 +1386,31 @@ class _SessionScreenState extends State<SessionScreen> {
       context: context,
       builder: (context) => AlertDialog(
         backgroundColor: const Color(0xFF1E293B),
-        title: const Text('Resign Game?', style: TextStyle(color: Colors.white)),
+        title: const Text('Resign Match', style: TextStyle(color: Colors.white)),
         content: const Text(
-          'Are you sure you want to resign the game? Your opponent will win.',
+          'Are you sure you want to resign this game?',
           style: TextStyle(color: Color(0xFF94A3B8)),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
+            child: const Text('Cancel', style: TextStyle(color: Colors.white70)),
           ),
-          TextButton(
+          ElevatedButton(
             onPressed: () {
               Navigator.pop(context);
+              if (!_isBotMode) _sendAction('resign');
               _freezeClocks();
               setState(() {
                 _isGameOver = true;
                 _gameResult = _isUserWhite ? '0-1' : '1-0';
                 _gameStatusMessage = 'Opponent wins (You resigned)';
+                _recordMatchOutcome(userWon: false);
                 _syncBoardController(animate: false, resetPremove: true);
               });
-              _sendAction('resign');
             },
-            child: const Text('Resign', style: TextStyle(color: Colors.red)),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent),
+            child: const Text('Resign'),
           ),
         ],
       ),
@@ -893,94 +1419,783 @@ class _SessionScreenState extends State<SessionScreen> {
 
   void _offerDraw() {
     if (_isGameOver) return;
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF1E293B),
-        title: const Text('Declare Draw?', style: TextStyle(color: Colors.white)),
-        content: const Text(
-          'Send a draw offer to your opponent?',
-          style: TextStyle(color: Color(0xFF94A3B8)),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
+    if (_isBotMode) {
+      if (_botAdvantageCp <= -150) {
+        _freezeClocks();
+        setState(() {
+          _isGameOver = true;
+          _gameResult = '1/2-1/2';
+          _gameStatusMessage = 'Game Drawn (Bot accepted!)';
+          _recordMatchOutcome(userWon: null);
+          _syncBoardController(animate: false, resetPremove: true);
+        });
+      } else {
+        _showActionNotification(
+          '${widget.botProfile!.name} declines the draw — keep fighting!',
+        );
+      }
+      return;
+    }
+    _sendAction('draw_offer');
+    _showActionNotification('Draw offer sent to opponent.');
+  }
+
+  void _offerRematch() {
+    if (_isBotMode) {
+      setState(() => _resetForRematch(swapColors: true));
+      _showActionNotification(
+        'Rematch vs ${widget.botProfile!.name}! You are ${_isUserWhite ? "WHITE" : "BLACK"}.',
+      );
+      return;
+    }
+    _sendAction('rematch_offer');
+    _showActionNotification('Rematch offer sent to opponent.');
+  }
+
+  Future<void> _hangUpAndExit() async {
+    if (_transport != null) {
+      await _transport!.leaveGracefully();
+    }
+    if (mounted) {
+      Navigator.pop(context);
+    }
+  }
+
+  void _toggleMic() => unawaited(_transport?.setMicrophoneMuted(!_micMuted));
+  void _toggleCam() => unawaited(_transport?.setCameraEnabled(!_cameraOn));
+  void _toggleOpponentMute() =>
+      _transport?.setOpponentAudioMuted(!_opponentMuted);
+
+  String _formatDuration(Duration d) {
+    final totalSecs = d.inSeconds.clamp(0, 359999);
+    final mins = (totalSecs ~/ 60).toString().padLeft(2, '0');
+    final secs = (totalSecs % 60).toString().padLeft(2, '0');
+    return '$mins:$secs';
+  }
+
+  // ---------------------------------------------------------------------------
+  // SHARED UI BUILDING BLOCKS
+  // ---------------------------------------------------------------------------
+
+  /// Slim Top Metrics Panel (matching the green box in the user's mockup):
+  ///  - Session name / connection badge (24h P2P vs 10m Relay countdown vs Bot)
+  ///  - Viewers watching · Daily gained points · Head-to-head wins vs opponent
+  Widget _buildMetricsTopBar({bool compact = false}) {
+    final mode = _transport?.mode;
+    Color badgeColor;
+    String badgeText;
+    if (_isBotMode) {
+      badgeColor = widget.botProfile!.accentColor;
+      badgeText = '${widget.botProfile!.baseEmoji} ${widget.botProfile!.rating}';
+    } else if (mode == TransportMode.p2pDirect) {
+      badgeColor = Colors.greenAccent;
+      badgeText = _transport!.forceP2P ? 'P2P 24h' : 'P2P 24h';
+    } else if (mode == TransportMode.livekitCloud) {
+      final rem = _transport!.livekitRemainingSeconds ?? 600;
+      badgeColor = rem <= 60
+          ? Colors.redAccent
+          : (rem <= 120 ? Colors.amberAccent : const Color(0xFF06B6D4));
+      badgeText = _transport!.badgeLabel;
+    } else if (mode == TransportMode.reconnectingP2P) {
+      badgeColor = Colors.orangeAccent;
+      badgeText = 'Paused';
+    } else {
+      badgeColor = Colors.white70;
+      badgeText = _transport?.badgeLabel ?? 'Live';
+    }
+
+    return Container(
+      height: compact ? 30 : 36,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: const BoxDecoration(
+        color: Color(0xFF0B1120),
+        border: Border(bottom: BorderSide(color: Color(0xFF1E293B), width: 1)),
+      ),
+      child: Row(
+        children: [
+          // Back / Menu button
+          GestureDetector(
+            onTap: _hangUpAndExit,
+            child: const Padding(
+              padding: EdgeInsets.only(right: 6),
+              child: Icon(Icons.arrow_back_ios_new,
+                  size: 14, color: Colors.white70),
+            ),
           ),
-          TextButton(
-            onPressed: () {
-              Navigator.pop(context);
-              _sendAction('draw_offer');
-              _showActionNotification('Draw offer sent to opponent.');
-            },
-            child: const Text('Offer Draw', style: TextStyle(color: Colors.amber)),
+          // Connection / Room Badge (tappable to copy code in PvP!)
+          GestureDetector(
+            onTap: _isBotMode
+                ? null
+                : () {
+                    Clipboard.setData(ClipboardData(text: widget.roomId));
+                    _showActionNotification(
+                      'Room code ${widget.roomId} copied! Share with a friend.',
+                    );
+                  },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: badgeColor.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: badgeColor.withValues(alpha: 0.55)),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: badgeColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    badgeText,
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                      color: badgeColor,
+                    ),
+                  ),
+                  if (!_isBotMode) ...[
+                    const SizedBox(width: 4),
+                    Icon(Icons.copy, size: 10, color: badgeColor),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          // Hosted Table Name
+          Expanded(
+            child: Text(
+              _displayTitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: Colors.white70,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          // 1. People watching / in arena
+          _metricChip(
+            Icons.visibility_outlined,
+            '$_viewerCount',
+            const Color(0xFF94A3B8),
+            tooltip: 'People watching / in room',
+          ),
+          const SizedBox(width: 5),
+          // 2. Daily gained points
+          _metricChip(
+            Icons.bolt,
+            '+$_dailyPoints',
+            Colors.amberAccent,
+            tooltip: 'Daily gained arena points',
+          ),
+          const SizedBox(width: 5),
+          // 3. Head-to-head wins vs this opponent
+          _metricChip(
+            Icons.emoji_events_outlined,
+            '$_winsVsOpponent-$_lossesVsOpponent',
+            Colors.greenAccent,
+            tooltip:
+                'Session score vs opponent (W:$_winsVsOpponent L:$_lossesVsOpponent D:$_drawsVsOpponent)',
           ),
         ],
       ),
     );
   }
 
-  void _offerRematch() {
-    _sendAction('rematch_offer');
-    _showActionNotification('Rematch offer sent!');
+  Widget _metricChip(
+    IconData icon,
+    String value,
+    Color color, {
+    required String tooltip,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: const Color(0xFF1E293B),
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: color.withValues(alpha: 0.3)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 11, color: color),
+            const SizedBox(width: 3),
+            Text(
+              value,
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w800,
+                color: color,
+                fontFamily: 'monospace',
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
-  void _toggleMic() async {
-    await _transport.setMicrophoneMuted(!_micMuted);
+  /// Compact Lichess-style Player Bar (Name + Captured Pieces + Big Crisp Clock)
+  Widget _buildLichessPlayerBar({
+    required String name,
+    required dc.Side playerSide,
+    required Duration timer,
+    required bool isActive,
+    required bool isOnline,
+  }) {
+    final shownPos = _engine.positionAtPly(_activePly);
+    final captured = _engine.capturedPiecesBy(playerSide, forPosition: shownPos);
+    final matAdv = _engine.materialAdvantage(playerSide, forPosition: shownPos);
+    final bool lowTime = _hasClock && timer.inSeconds <= 20 && isActive;
+
+    return Container(
+      height: 32,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      color: const Color(0xFF111827),
+      child: Row(
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(
+              color: isOnline ? Colors.greenAccent : Colors.orangeAccent,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: Colors.white,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: CapturedPiecesRow(
+                capturedRoles: captured,
+                capturedPieceColor: playerSide.opposite,
+                materialAdvantage: matAdv,
+                pieceAssets: _boardPrefs.pieceSet.assets,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          if (_hasClock)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+              decoration: BoxDecoration(
+                color: lowTime
+                    ? Colors.red.shade900
+                    : (isActive
+                        ? const Color(0xFF0E7490)
+                        : const Color(0xFF1F2937)),
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(
+                  color: lowTime
+                      ? Colors.redAccent
+                      : (isActive ? const Color(0xFF22D3EE) : Colors.white12),
+                  width: 1,
+                ),
+              ),
+              child: Text(
+                _formatDuration(timer),
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w900,
+                  fontFamily: 'monospace',
+                  color: isActive ? Colors.white : Colors.white60,
+                ),
+              ),
+            )
+          else
+            const Text(
+              '∞ Casual',
+              style: TextStyle(
+                fontSize: 11,
+                color: Colors.white54,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
-  void _toggleCamera() async {
-    await _transport.setCameraEnabled(!_cameraOn);
+  /// Official Lichess `chessground` Board + Optional Eval Bar + Floating Tactical Alert
+  Widget _buildBoardWithOverlays({required double maxW, required double maxH}) {
+    final bool showEval = _reviewMode;
+    final double evalW = showEval ? 18.0 : 0.0;
+    final double gap = showEval ? 4.0 : 0.0;
+    final double boardSize = max(120.0, min(maxW - evalW - gap, maxH));
+    final shapes = _buildBoardShapes();
+
+    return SizedBox(
+      width: boardSize + evalW + gap,
+      height: boardSize,
+      child: Stack(
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (showEval) ...[
+                EvalBarWidget(
+                  evalWhiteCp: _lastEvalWhiteCp,
+                  mateInWhite: _lastMateWhite,
+                  flipped: _boardOrientation == dc.Side.black,
+                  width: evalW,
+                ),
+                SizedBox(width: gap),
+              ],
+              SizedBox(
+                width: boardSize,
+                height: boardSize,
+                child: cg.Chessboard(
+                  size: boardSize,
+                  orientation: _boardOrientation,
+                  controller: _boardController,
+                  shapes: shapes,
+                  settings: cg.ChessboardSettings(
+                    colorScheme: _boardPrefs.theme.scheme,
+                    pieceAssets: _boardPrefs.pieceSet.assets,
+                    enableCoordinates: _boardPrefs.showCoordinates,
+                    enablePremoves: _boardPrefs.enablePremoves,
+                    autoQueenPromotionOnPremove: true,
+                    animationDuration: const Duration(milliseconds: 180),
+                    showLastMove: true,
+                    showValidMoves: true,
+                    dragFeedbackScale: 1.55,
+                  ),
+                  onMove: _onBoardMove,
+                ),
+              ),
+            ],
+          ),
+
+          // Pause-on-Disconnect Overlay Banner (never kicks player out!)
+          if (_opponentPaused)
+            Positioned(
+              top: 8,
+              left: evalW + gap + 8,
+              right: 8,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xEE1E293B),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: Colors.orangeAccent, width: 1.4),
+                ),
+                child: Row(
+                  children: [
+                    const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        valueColor:
+                            AlwaysStoppedAnimation<Color>(Colors.orangeAccent),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Paused (${_formatDuration(Duration(seconds: _pausedSeconds))}) · ${_transport?.pauseReason ?? "Waiting for opponent..."}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.orangeAccent,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    TextButton(
+                      onPressed: () => unawaited(_transport?.retryDirectP2P()),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 2),
+                        minimumSize: Size.zero,
+                        backgroundColor:
+                            Colors.greenAccent.withValues(alpha: 0.15),
+                      ),
+                      child: const Text(
+                        'Retry P2P',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.greenAccent,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+          // Floating Tactical / Threat / Hint Popup Banner
+          if (_activeAlert != null && !_opponentPaused)
+            Positioned(
+              top: 8,
+              left: evalW + gap + 8,
+              right: 8,
+              child: GestureDetector(
+                onTap: () => setState(() => _activeAlert = null),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  decoration: BoxDecoration(
+                    color: const Color(0xF00F172A),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: _activeAlert!.color, width: 1.4),
+                    boxShadow: [
+                      BoxShadow(
+                        color: _activeAlert!.color.withValues(alpha: 0.25),
+                        blurRadius: 10,
+                      ),
+                    ],
+                  ),
+                  child: Row(
+                    children: [
+                      Text(_activeAlert!.emoji,
+                          style: const TextStyle(fontSize: 18)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _activeAlert!.title,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
+                                color: _activeAlert!.color,
+                              ),
+                            ),
+                            Text(
+                              _activeAlert!.message,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 10,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Icon(Icons.close, size: 14, color: Colors.white54),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
+          // Game Over Banner with 1-Tap Engine Review & Rematch!
+          if (_isGameOver && !_reviewMode)
+            Positioned(
+              bottom: 10,
+              left: evalW + gap + 10,
+              right: 10,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xF20F172A),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFF7C3AED), width: 1.5),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      _gameStatusMessage,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.amberAccent,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        ElevatedButton.icon(
+                          onPressed: _openEngineReview,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF06B6D4),
+                            foregroundColor: Colors.black,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 7),
+                            minimumSize: Size.zero,
+                          ),
+                          icon: const Icon(Icons.analytics_outlined, size: 15),
+                          label: const Text(
+                            'Engine Review',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w900,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        ElevatedButton.icon(
+                          onPressed: _offerRematch,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF7C3AED),
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 7),
+                            minimumSize: Size.zero,
+                          ),
+                          icon: const Icon(Icons.replay, size: 15),
+                          label: const Text(
+                            'Rematch',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
-  void _toggleOpponentMute() {
-    _transport.setOpponentAudioMuted(!_opponentMuted);
+  /// Slim Controls Strip (matching the mockup's `controls` box + pink Chat Overlay Button!)
+  Widget _buildControlsStrip() {
+    return Container(
+      height: 50,
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      decoration: const BoxDecoration(
+        color: Color(0xFF111827),
+        border: Border.symmetric(
+          horizontal: BorderSide(color: Color(0xFF1E293B), width: 1),
+        ),
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) => SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minWidth: constraints.maxWidth),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+          if (!_isBotMode) ...[
+            _compactControlIcon(
+              icon: _micMuted ? Icons.mic_off : Icons.mic,
+              label: _micMuted ? 'Muted' : 'Mic',
+              color: _micMuted ? Colors.redAccent : const Color(0xFF7C3AED),
+              onTap: _toggleMic,
+            ),
+            _compactControlIcon(
+              icon: _cameraOn ? Icons.videocam : Icons.videocam_off,
+              label: _cameraOn ? 'Cam' : 'Off',
+              color: _cameraOn ? const Color(0xFF06B6D4) : Colors.redAccent,
+              onTap: _toggleCam,
+            ),
+          ] else ...[
+            _compactControlIcon(
+              icon: Icons.lightbulb_outline,
+              label: 'Hint',
+              color: Colors.amberAccent,
+              onTap: _requestHint,
+            ),
+          ],
+
+          // CHAT OVERLAY BUTTON (opens from bottom, dismissible by tapping anywhere or X!)
+          _compactControlIcon(
+            icon: Icons.chat_bubble_outline,
+            label: 'Chat',
+            color: const Color(0xFFEC4899),
+            badgeCount: _unreadChatCount,
+            onTap: _openChatBottomSheet,
+          ),
+
+          if (_isGameOver || _reviewMode)
+            _compactControlIcon(
+              icon: _reviewMode
+                  ? Icons.close_fullscreen
+                  : Icons.analytics_outlined,
+              label: _reviewMode ? 'Exit Rev' : 'Review',
+              color: const Color(0xFF06B6D4),
+              onTap: () {
+                if (_reviewMode) {
+                  setState(() {
+                    _reviewMode = false;
+                    _viewingPly = null;
+                    _syncBoardController(animate: false);
+                  });
+                } else {
+                  unawaited(_openEngineReview());
+                }
+              },
+            )
+          else ...[
+            _compactControlIcon(
+              icon: Icons.flag_outlined,
+              label: 'Resign',
+              color: Colors.redAccent,
+              onTap: _resign,
+            ),
+            _compactControlIcon(
+              icon: Icons.handshake_outlined,
+              label: 'Draw',
+              color: Colors.amber,
+              onTap: _offerDraw,
+            ),
+          ],
+
+          _compactControlIcon(
+            icon: Icons.flip,
+            label: 'Flip',
+            color: Colors.blueAccent,
+            onTap: () => setState(
+              () => _boardOrientation = _boardOrientation.opposite,
+            ),
+          ),
+
+          _compactControlIcon(
+            icon: Icons.tune,
+            label: 'More',
+            color: Colors.white70,
+            onTap: () => setState(() => _showPopover = !_showPopover),
+          ),
+
+          _compactControlIcon(
+            icon: Icons.call_end,
+            label: 'Leave',
+            color: Colors.red,
+            filled: true,
+            onTap: _hangUpAndExit,
+          ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
-  void _jumpToPly(int? targetPly) {
-    setState(() {
-      if (targetPly == null || targetPly >= _engine.ply) {
-        _viewingPly = null;
-      } else {
-        _viewingPly = targetPly.clamp(0, _engine.ply);
-      }
-      _refreshStatusMessage();
-      _syncBoardController(animate: false, resetPremove: true);
-    });
-  }
-
-  String _formatDuration(Duration d) {
-    final totalMs = max(0, d.inMilliseconds);
-    if (totalMs < 10000) {
-      final secs = (totalMs ~/ 1000).toString().padLeft(2, '0');
-      final tenths = (totalMs % 1000) ~/ 100;
-      return '00:$secs.$tenths';
-    }
-    final totalSecs = (totalMs + 999) ~/ 1000;
-    final minutes = (totalSecs ~/ 60).toString().padLeft(2, '0');
-    final seconds = (totalSecs % 60).toString().padLeft(2, '0');
-    return '$minutes:$seconds';
-  }
-
-  /// Renders a full-view uncropped video pane (`contain` letterboxing on black canvas).
-  Widget _buildVideoFeed({
+  Widget _compactControlIcon({
+    required IconData icon,
     required String label,
-    required Color activeColor,
+    required Color color,
+    required VoidCallback onTap,
+    int badgeCount = 0,
+    bool filled = false,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Container(
+                  width: 30,
+                  height: 24,
+                  decoration: BoxDecoration(
+                    color: filled ? color : color.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(
+                      color: color.withValues(alpha: filled ? 1.0 : 0.55),
+                      width: 1,
+                    ),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: 14,
+                    color: filled ? Colors.white : color,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  label,
+                  style: const TextStyle(
+                    fontSize: 8.5,
+                    height: 1.0,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.white70,
+                  ),
+                ),
+              ],
+            ),
+            if (badgeCount > 0)
+              Positioned(
+                top: -3,
+                right: -4,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFEC4899),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    badgeCount > 9 ? '9+' : '$badgeCount',
+                    style: const TextStyle(
+                      fontSize: 8,
+                      fontWeight: FontWeight.w900,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Opponent (`op1`) or Local (`op2`) Video Panel (always `contain` uncropped!)
+  Widget _buildVideoPanel({
+    required String label,
+    required Color accentColor,
     required bool cameraActive,
     required Widget? videoWidget,
-    double? height,
-    double? width,
     bool isMuted = false,
+    bool isAudioLive = false,
   }) {
     return Container(
-      height: height,
-      width: width,
-      clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: Colors.black,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.orange.shade400.withValues(alpha: 0.75), width: 1.4),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: accentColor.withValues(alpha: 0.65), width: 1.2),
       ),
+      clipBehavior: Clip.antiAlias,
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -988,366 +2203,752 @@ class _SessionScreenState extends State<SessionScreen> {
             videoWidget
           else
             Center(
-              child: LayoutBuilder(
-                builder: (context, c) {
-                  final iconSz = min(min(c.maxHeight, c.maxWidth) * 0.45, 58.0);
-                  return Icon(
-                    cameraActive ? Icons.person : Icons.person_off,
-                    size: max(18.0, iconSz),
-                    color: Colors.orange.shade400.withValues(alpha: 0.3),
-                  );
-                },
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    cameraActive ? Icons.person : Icons.videocam_off,
+                    size: 28,
+                    color: Colors.white24,
+                  ),
+                  if (isAudioLive) ...[
+                    const SizedBox(height: 4),
+                    const Text(
+                      'Voice Active',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.greenAccent,
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
           Positioned(
-            bottom: 8,
-            left: 10,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.68),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 11,
-                  color: activeColor,
-                  fontWeight: FontWeight.bold,
+            bottom: 5,
+            left: 6,
+            right: 6,
+            child: Row(
+              children: [
+                Flexible(
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.68),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.bold,
+                        color: accentColor,
+                      ),
+                    ),
+                  ),
                 ),
-              ),
+                if (isMuted) ...[
+                  const SizedBox(width: 4),
+                  Container(
+                    padding: const EdgeInsets.all(2),
+                    decoration: const BoxDecoration(
+                      color: Colors.redAccent,
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(
+                      Icons.volume_off,
+                      size: 10,
+                      color: Colors.white,
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
-          Positioned(
-            top: 8,
-            right: 10,
-            child: Container(
-              width: 9,
-              height: 9,
-              decoration: BoxDecoration(
-                color: cameraActive ? Colors.greenAccent : Colors.redAccent,
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.black54, width: 1),
-              ),
-            ),
-          ),
-          if (isMuted)
-            Positioned(
-              bottom: 8,
-              right: 10,
-              child: Container(
-                padding: const EdgeInsets.all(4),
-                decoration: const BoxDecoration(
-                  color: Colors.red,
-                  shape: BoxShape.circle,
-                ),
-                child: const Icon(Icons.volume_off, size: 12, color: Colors.white),
-              ),
-            ),
         ],
       ),
     );
   }
 
-  Widget _buildRoomCodePill() {
-    return GestureDetector(
-      onTap: () async {
-        await Clipboard.setData(ClipboardData(text: widget.roomId));
-        if (mounted) {
-          _showActionNotification('Copied room code: ${widget.roomId}');
-        }
-      },
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+  /// Renders either `BotEmojiFeed` (Bot Mode) or Opponent Video (`op1`).
+  Widget _buildOp1Panel() {
+    if (_isBotMode) {
+      final mood = BotMood.fromAdvantage(
+        _botAdvantageCp,
+        isThinking: _botThinking,
+      );
+      return BotEmojiFeed(
+        bot: widget.botProfile!,
+        mood: mood,
+        botAdvantageCp: _botAdvantageCp,
+        isThinking: _botThinking,
+        latestComment: _botLatestComment,
+      );
+    }
+    final mode = _transport?.mode;
+    return _buildVideoPanel(
+      label: 'Opponent · ${_transport?.badgeLabel ?? ''}',
+      accentColor: mode == TransportMode.p2pDirect
+          ? Colors.greenAccent
+          : (mode == TransportMode.livekitCloud
+              ? const Color(0xFF06B6D4)
+              : Colors.orangeAccent),
+      cameraActive: _transport?.hasRemoteVideo ?? false,
+      videoWidget: _transport?.buildRemoteVideoView(),
+      isMuted: _opponentMuted,
+      isAudioLive: _transport?.hasRemoteAudio ?? false,
+    );
+  }
+
+  /// Renders either Local Camera (`op2`) or Bot Coach / Engine Mini-Summary card.
+  Widget _buildOp2Panel() {
+    if (_reviewMode) {
+      return _buildCompactEngineReviewCard();
+    }
+    if (_isBotMode && !_cameraOn) {
+      return Container(
+        padding: const EdgeInsets.all(8),
         decoration: BoxDecoration(
-          color: const Color(0xFF0F172A),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: const Color(0xFF334155)),
+          color: const Color(0xFF1E293B),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: const Color(0xFF06B6D4).withValues(alpha: 0.45),
+          ),
         ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Text(
-              widget.roomId,
-              style: const TextStyle(
-                fontSize: 11,
-                fontFamily: 'monospace',
-                color: Color(0xFF06B6D4),
+            const Text(
+              'You · Tactical Coach',
+              style: TextStyle(
+                fontSize: 10.5,
                 fontWeight: FontWeight.bold,
+                color: Color(0xFF06B6D4),
               ),
             ),
-            const SizedBox(width: 4),
-            const Icon(Icons.copy, size: 11, color: Color(0xFF94A3B8)),
+            const SizedBox(height: 6),
+            Text(
+              _gameStatusMessage,
+              maxLines: 2,
+              textAlign: TextAlign.center,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 10, color: Colors.white70),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              alignment: WrapAlignment.center,
+              children: [
+                ActionChip(
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  backgroundColor: Colors.amberAccent.withValues(alpha: 0.16),
+                  side: const BorderSide(color: Colors.amberAccent),
+                  label: const Text(
+                    '💡 Hint',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.amberAccent,
+                    ),
+                  ),
+                  onPressed: _requestHint,
+                ),
+                ActionChip(
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  backgroundColor:
+                      const Color(0xFF06B6D4).withValues(alpha: 0.16),
+                  side: const BorderSide(color: Color(0xFF06B6D4)),
+                  label: const Text(
+                    '📊 Review',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF06B6D4),
+                    ),
+                  ),
+                  onPressed: _openEngineReview,
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+    return _buildVideoPanel(
+      label: 'You (Local)',
+      accentColor: const Color(0xFF06B6D4),
+      cameraActive: _cameraOn && (_transport?.hasLocalVideo ?? false),
+      videoWidget: _transport?.buildLocalVideoView(),
+      isMuted: _micMuted,
+    );
+  }
+
+  /// Lichess-style MultiPV Engine Analysis & Post-Match Review Card!
+  Widget _buildCompactEngineReviewCard() {
+    final entry = _reviewSummary?.entryForPly(_activePly);
+
+    return Container(
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1E293B),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFF06B6D4), width: 1.2),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.psychology, size: 14, color: Color(0xFF06B6D4)),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  'Engine (D${_boardPrefs.engineDepth} · ${_boardPrefs.engineMultiPv}L)',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+              GestureDetector(
+                onTap: () => _openBoardThemeSheet(focusEngine: true),
+                child: const Icon(Icons.settings, size: 14, color: Colors.white70),
+              ),
+            ],
+          ),
+          if (_reviewComputing) ...[
+            const SizedBox(height: 4),
+            LinearProgressIndicator(
+              value: _reviewTotalPlies > 0
+                  ? _reviewDonePlies / _reviewTotalPlies
+                  : null,
+              minHeight: 3,
+              backgroundColor: Colors.white12,
+              valueColor:
+                  const AlwaysStoppedAnimation<Color>(Color(0xFF06B6D4)),
+            ),
+            Text(
+              'Reviewing move $_reviewDonePlies/$_reviewTotalPlies...',
+              style: const TextStyle(fontSize: 9, color: Colors.white54),
+            ),
+          ] else if (_reviewSummary != null) ...[
+            const SizedBox(height: 3),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'W: ${_reviewSummary!.whiteAccuracy.toStringAsFixed(0)}%',
+                  style: const TextStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                  ),
+                ),
+                Text(
+                  'B: ${_reviewSummary!.blackAccuracy.toStringAsFixed(0)}%',
+                  style: const TextStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white70,
+                  ),
+                ),
+              ],
+            ),
+          ],
+          if (entry != null) ...[
+            const SizedBox(height: 3),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+              decoration: BoxDecoration(
+                color: entry.classification.color.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(5),
+              ),
+              child: Text(
+                '${entry.classification.symbol} ${entry.explanation}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.w600,
+                  color: entry.classification.color,
+                ),
+              ),
+            ),
+          ],
+          const Divider(height: 8, color: Colors.white12),
+          Expanded(
+            child: _analyzingPosition && _liveAnalysisLines.isEmpty
+                ? const Center(
+                    child: SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  )
+                : ListView.builder(
+                    padding: EdgeInsets.zero,
+                    itemCount: _liveAnalysisLines.length,
+                    itemBuilder: (_, idx) {
+                      final line = _liveAnalysisLines[idx];
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 3),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 34,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 3, vertical: 1),
+                              decoration: BoxDecoration(
+                                color: line.scoreWhiteCp >= 0
+                                    ? Colors.white.withValues(alpha: 0.9)
+                                    : const Color(0xFF0F172A),
+                                borderRadius: BorderRadius.circular(3),
+                              ),
+                              child: Text(
+                                line.formattedScore,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.w900,
+                                  color: line.scoreWhiteCp >= 0
+                                      ? Colors.black
+                                      : Colors.white,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 5),
+                            Expanded(
+                              child: Text(
+                                line.sanMoves.join(' '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 10,
+                                  fontFamily: 'monospace',
+                                  color: Colors.white70,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Bottom Move Scrubber Strip (`|< < 1. e4 e5 2. Nf3 ... > >|`)
+  Widget _buildMoveScrubberBar() {
+    return Container(
+      height: 28,
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      color: const Color(0xFF0B1120),
+      child: Row(
+        children: [
+          _scrubBtn(Icons.first_page, _activePly > 0 ? () => _jumpToPly(0) : null),
+          _scrubBtn(
+            Icons.chevron_left,
+            _activePly > 0 ? () => _jumpToPly(_activePly - 1) : null,
+          ),
+          Expanded(
+            child: _engine.history.isEmpty
+                ? Center(
+                    child: Text(
+                      _gameStatusMessage,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 10,
+                        color: Colors.white54,
+                      ),
+                    ),
+                  )
+                : ListView.builder(
+                    controller: _moveListScroll,
+                    scrollDirection: Axis.horizontal,
+                    itemCount: _engine.history.length,
+                    itemBuilder: (_, idx) {
+                      final rec = _engine.history[idx];
+                      final isSelected = _activePly == rec.ply;
+                      final rev = _reviewSummary?.entryForPly(rec.ply);
+                      return GestureDetector(
+                        onTap: () => _jumpToPly(rec.ply),
+                        child: Container(
+                          margin: const EdgeInsets.symmetric(
+                              horizontal: 2, vertical: 3),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 5, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: isSelected
+                                ? const Color(0xFF7C3AED)
+                                : const Color(0xFF1E293B),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                rec.ply.isOdd
+                                    ? '${(rec.ply + 1) ~/ 2}.${rec.san}'
+                                    : rec.san,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: isSelected
+                                      ? FontWeight.bold
+                                      : FontWeight.w500,
+                                  color: Colors.white,
+                                ),
+                              ),
+                              if (rev != null &&
+                                  rev.classification !=
+                                      MoveClassification.good) ...[
+                                const SizedBox(width: 2),
+                                Text(
+                                  rev.classification.symbol,
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.w900,
+                                    color: rev.classification.color,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          _scrubBtn(
+            Icons.chevron_right,
+            _activePly < _engine.ply ? () => _jumpToPly(_activePly + 1) : null,
+          ),
+          _scrubBtn(
+            Icons.last_page,
+            _activePly < _engine.ply ? () => _jumpToPly(_engine.ply) : null,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _scrubBtn(IconData icon, VoidCallback? onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: Icon(
+          icon,
+          size: 16,
+          color: onTap != null ? Colors.white70 : Colors.white24,
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1. MOBILE PORTRAIT LAYOUT (EXACT MATCH TO USER'S LICHESS MOBILE MOCKUP!)
+  // ---------------------------------------------------------------------------
+  Widget _buildMobilePortraitArena(double totalWidth, double totalHeight) {
+    // Fixed compact chrome: Top metrics (36) + 2 player bars (64) + controls (46) + move strip (28) = 174px
+    const double fixedChrome = 36 + 32 + 32 + 46 + 28 + 12;
+    final double availForBoardAndVideos = max(240.0, totalHeight - fixedChrome);
+
+    // Reserve at least ~125px (or 24%) for the side-by-side `op1` | `op2` videos
+    // while keeping the chessboard as large as possible — full edge-to-edge width!
+    final double minVideosH =
+        (_showOpponentFeed || _showLocalFeed || _reviewMode) ? 128.0 : 0.0;
+    final double maxBoardH = max(180.0, availForBoardAndVideos - minVideosH);
+    final double boardAreaH = min(totalWidth, maxBoardH);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 1. TOP METRICS PANEL (viewers, daily points, wins vs opponent)
+        _buildMetricsTopBar(),
+
+        // 2. OPPONENT BAR + EDGE-TO-EDGE CHESSBOARD + YOUR BAR
+        _buildLichessPlayerBar(
+          name: _isBotMode
+              ? '${widget.botProfile!.name} ${widget.botProfile!.rating}'
+              : 'Opponent (${_isUserWhite ? "Black" : "White"})',
+          playerSide: _mySide.opposite,
+          timer: _isUserWhite ? _displayBlackTime : _displayWhiteTime,
+          isActive: !_isUserTurn && _isClockRunning,
+          isOnline: _opponentConnected && !_opponentPaused,
+        ),
+        Center(
+          child: _buildBoardWithOverlays(
+            maxW: totalWidth,
+            maxH: boardAreaH,
+          ),
+        ),
+        _buildLichessPlayerBar(
+          name: 'You (${_isUserWhite ? "White" : "Black"})',
+          playerSide: _mySide,
+          timer: _isUserWhite ? _displayWhiteTime : _displayBlackTime,
+          isActive: _isUserTurn && _isClockRunning,
+          isOnline: true,
+        ),
+
+        // 3. SLIM CONTROLS STRIP (with Chat overlay button!)
+        _buildControlsStrip(),
+
+        // 4. SIDE-BY-SIDE `op1` | `op2` VIDEO / BOT EMOJI PANELS
+        if (_showOpponentFeed || _showLocalFeed || _reviewMode)
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(6, 5, 6, 4),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (_showOpponentFeed) Expanded(child: _buildOp1Panel()),
+                  if (_showOpponentFeed && (_showLocalFeed || _reviewMode))
+                    const SizedBox(width: 6),
+                  if (_showLocalFeed || _reviewMode)
+                    Expanded(child: _buildOp2Panel()),
+                ],
+              ),
+            ),
+          )
+        else
+          const Spacer(),
+
+        // 5. BOTTOM MOVE SCRUBBER STRIP
+        _buildMoveScrubberBar(),
+      ],
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. MOBILE LANDSCAPE LAYOUT (MAXIMIZED PLAYSCREEN ON ROTATED PHONES!)
+  // ---------------------------------------------------------------------------
+  Widget _buildMobileLandscapeArena(double totalWidth, double totalHeight) {
+    final double maxBoardH = max(160.0, totalHeight - 64);
+    final double boardSize = min(maxBoardH, totalWidth * 0.54);
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Left: Full-height Chessboard + thin clock bars
+        SizedBox(
+          width: boardSize + (_reviewMode ? 22 : 0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildLichessPlayerBar(
+                name: _isBotMode ? widget.botProfile!.name : 'Opponent',
+                playerSide: _mySide.opposite,
+                timer: _isUserWhite ? _displayBlackTime : _displayWhiteTime,
+                isActive: !_isUserTurn && _isClockRunning,
+                isOnline: _opponentConnected && !_opponentPaused,
+              ),
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (_, box) => Center(
+                    child: _buildBoardWithOverlays(
+                      maxW: box.maxWidth,
+                      maxH: box.maxHeight,
+                    ),
+                  ),
+                ),
+              ),
+              _buildLichessPlayerBar(
+                name: 'You',
+                playerSide: _mySide,
+                timer: _isUserWhite ? _displayWhiteTime : _displayBlackTime,
+                isActive: _isUserTurn && _isClockRunning,
+                isOnline: true,
+              ),
+            ],
+          ),
+        ),
+        // Right: Metrics + Side-by-side op1/op2 + Controls + Move Scrubber
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildMetricsTopBar(compact: true),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (_showOpponentFeed) Expanded(child: _buildOp1Panel()),
+                      if (_showOpponentFeed && (_showLocalFeed || _reviewMode))
+                        const SizedBox(width: 6),
+                      if (_showLocalFeed || _reviewMode)
+                        Expanded(child: _buildOp2Panel()),
+                    ],
+                  ),
+                ),
+              ),
+              _buildControlsStrip(),
+              _buildMoveScrubberBar(),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. WIDE DESKTOP STUDIO LAYOUT (3-Column Full-Width Web Arena!)
+  // ---------------------------------------------------------------------------
+  Widget _buildWideDesktopArena(double totalWidth, double totalHeight) {
+    final double usableW = min(totalWidth, 1680.0);
+    final double leftW = (usableW * 0.25).clamp(240.0, 380.0);
+    final double rightW = (usableW * 0.26).clamp(260.0, 400.0);
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1680),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildMetricsTopBar(),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // LEFT COLUMN: Opponent Video/Bot Emoji (`op1`) + Local Video (`op2`)
+                    SizedBox(
+                      width: leftW,
+                      child: Column(
+                        children: [
+                          Expanded(child: _buildOp1Panel()),
+                          const SizedBox(height: 10),
+                          Expanded(
+                            child: _isBotMode && !_cameraOn
+                                ? _buildVideoPanel(
+                                    label: 'You (Camera Off)',
+                                    accentColor: const Color(0xFF06B6D4),
+                                    cameraActive: false,
+                                    videoWidget: null,
+                                  )
+                                : _buildVideoPanel(
+                                    label: 'You (Local)',
+                                    accentColor: const Color(0xFF06B6D4),
+                                    cameraActive: _cameraOn &&
+                                        (_transport?.hasLocalVideo ?? false),
+                                    videoWidget:
+                                        _transport?.buildLocalVideoView(),
+                                    isMuted: _micMuted,
+                                  ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+
+                    // CENTER COLUMN: Maximum-size Lichess Board + Clocks + Controls
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _buildLichessPlayerBar(
+                            name: _isBotMode
+                                ? '${widget.botProfile!.name} (${widget.botProfile!.rating})'
+                                : 'Opponent (${_isUserWhite ? "Black" : "White"})',
+                            playerSide: _mySide.opposite,
+                            timer: _isUserWhite
+                                ? _displayBlackTime
+                                : _displayWhiteTime,
+                            isActive: !_isUserTurn && _isClockRunning,
+                            isOnline: _opponentConnected && !_opponentPaused,
+                          ),
+                          Expanded(
+                            child: LayoutBuilder(
+                              builder: (_, box) => Center(
+                                child: _buildBoardWithOverlays(
+                                  maxW: box.maxWidth,
+                                  maxH: box.maxHeight,
+                                ),
+                              ),
+                            ),
+                          ),
+                          _buildLichessPlayerBar(
+                            name: 'You (${_isUserWhite ? "White" : "Black"})',
+                            playerSide: _mySide,
+                            timer: _isUserWhite
+                                ? _displayWhiteTime
+                                : _displayBlackTime,
+                            isActive: _isUserTurn && _isClockRunning,
+                            isOnline: true,
+                          ),
+                          const SizedBox(height: 4),
+                          _buildControlsStrip(),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+
+                    // RIGHT COLUMN: Engine Review / Move History + Inline Chat
+                    SizedBox(
+                      width: rightW,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (_reviewMode) ...[
+                            Expanded(
+                              flex: 5,
+                              child: _buildCompactEngineReviewCard(),
+                            ),
+                            const SizedBox(height: 8),
+                          ],
+                          Expanded(
+                            flex: 5,
+                            child: _buildDesktopMoveHistoryPanel(),
+                          ),
+                          const SizedBox(height: 8),
+                          Expanded(
+                            flex: 5,
+                            child: _buildDesktopInlineChatPanel(),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildPlayerProfileRow({
-    required String name,
-    required dc.Side playerSide,
-    required Duration timer,
-    required bool isActive,
-    required Color color,
-    Widget? middleWidget,
-  }) {
-    final pos = _isViewingPast
-        ? _engine.positionAtPly(_viewingPly!)
-        : _engine.position;
-    final captured = _engine.capturedPiecesBy(playerSide, forPosition: pos);
-    final advantage = _engine.materialAdvantage(playerSide, forPosition: pos);
-
-    return Row(
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                name,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                  color: Colors.white,
-                ),
-              ),
-              if (captured.isNotEmpty || advantage > 0)
-                Padding(
-                  padding: const EdgeInsets.only(top: 2),
-                  child: CapturedPiecesRow(
-                    capturedRoles: captured,
-                    capturedPieceColor: playerSide.opposite,
-                    materialAdvantage: advantage,
-                    pieceAssets: _boardPrefs.pieceSet.assets,
-                  ),
-                ),
-            ],
-          ),
-        ),
-        if (middleWidget != null) ...[
-          const SizedBox(width: 6),
-          middleWidget,
-          const SizedBox(width: 6),
-        ],
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(
-            color: isActive ? color.withValues(alpha: 0.22) : const Color(0xFF0F172A),
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(
-              color: isActive ? color : const Color(0xFF334155),
-              width: isActive ? 1.5 : 1.0,
-            ),
-            boxShadow: isActive
-                ? [
-                    BoxShadow(
-                      color: color.withValues(alpha: 0.25),
-                      blurRadius: 8,
-                    ),
-                  ]
-                : [],
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (isActive) ...[
-                Icon(Icons.play_arrow, size: 12, color: color),
-                const SizedBox(width: 2),
-              ],
-              Icon(
-                Icons.access_time_filled,
-                size: 13,
-                color: isActive ? Colors.white : Colors.white30,
-              ),
-              const SizedBox(width: 5),
-              Text(
-                _formatDuration(timer),
-                style: TextStyle(
-                  fontSize: 13,
-                  fontFamily: 'monospace',
-                  fontWeight: FontWeight.bold,
-                  color: isActive ? Colors.white : Colors.white30,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
-  /// Builds the official Lichess `Chessboard` widget scaled cleanly to the available square space.
-  Widget _buildLichessBoard() {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final double size = max(120.0, min(constraints.maxWidth, constraints.maxHeight));
-        return Center(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: cg.Chessboard(
-              size: size,
-              orientation: _boardOrientation,
-              controller: _boardController,
-              settings: cg.ChessboardSettings(
-                colorScheme: _boardPrefs.theme.scheme,
-                pieceAssets: _boardPrefs.pieceSet.assets,
-                enableCoordinates: _boardPrefs.showCoordinates,
-                enablePremoves: _boardPrefs.enablePremoves,
-                showLastMove: true,
-                showValidMoves: true,
-                pieceShiftMethod: cg.PieceShiftMethod.either,
-                dragTargetKind: cg.DragTargetKind.circle,
-                animationDuration: const Duration(milliseconds: 180),
-              ),
-              onMove: _onBoardMove,
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  /// Status line + post-game quick actions (Rematch / Copy PGN).
-  Widget _buildStatusStrip() {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Flexible(
-          child: Text(
-            _gameStatusMessage,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.bold,
-              color: _isGameOver
-                  ? Colors.amberAccent
-                  : (_isViewingPast
-                      ? const Color(0xFF06B6D4)
-                      : (_isUserTurn && _transport.opponentConnected
-                          ? Colors.greenAccent
-                          : const Color(0xFF94A3B8))),
-            ),
-          ),
-        ),
-        if (_isViewingPast) ...[
-          const SizedBox(width: 8),
-          InkWell(
-            onTap: () => _jumpToPly(null),
-            borderRadius: BorderRadius.circular(6),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              decoration: BoxDecoration(
-                color: const Color(0xFF06B6D4).withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: const Color(0xFF06B6D4)),
-              ),
-              child: const Text(
-                'Live',
-                style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF06B6D4)),
-              ),
-            ),
-          ),
-        ],
-        if (_isGameOver && _transport.opponentConnected) ...[
-          const SizedBox(width: 10),
-          InkWell(
-            onTap: _offerRematch,
-            borderRadius: BorderRadius.circular(6),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-              decoration: BoxDecoration(
-                color: const Color(0xFF7C3AED),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: const Text(
-                'Rematch',
-                style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.white),
-              ),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  /// Compact horizontal SAN move strip for Portrait/Mobile mode.
-  Widget _buildCompactMoveRibbon() {
-    if (_engine.history.isEmpty) return const SizedBox.shrink();
-    final activePly = _viewingPly ?? _engine.ply;
-    return SizedBox(
-      height: 26,
-      child: Row(
-        children: [
-          Expanded(
-            child: ListView.builder(
-              controller: _moveListScroll,
-              scrollDirection: Axis.horizontal,
-              itemCount: _engine.history.length,
-              itemBuilder: (context, idx) {
-                final rec = _engine.history[idx];
-                final isSelected = rec.ply == activePly;
-                final prefix = idx.isEven ? '${(idx ~/ 2) + 1}. ' : '';
-                return GestureDetector(
-                  onTap: () => _jumpToPly(rec.ply == _engine.ply ? null : rec.ply),
-                  child: Container(
-                    margin: const EdgeInsets.only(right: 4),
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: isSelected
-                          ? const Color(0xFF7C3AED).withValues(alpha: 0.35)
-                          : const Color(0xFF0F172A),
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(
-                        color: isSelected
-                            ? const Color(0xFF7C3AED)
-                            : const Color(0xFF334155),
-                      ),
-                    ),
-                    child: Text(
-                      '$prefix${rec.san}',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontFamily: 'monospace',
-                        fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                        color: isSelected ? Colors.white : Colors.white70,
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
-          IconButton(
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
-            icon: const Icon(Icons.chevron_left, size: 18, color: Colors.white70),
-            onPressed: activePly > 0 ? () => _jumpToPly(activePly - 1) : null,
-          ),
-          IconButton(
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
-            icon: const Icon(Icons.chevron_right, size: 18, color: Colors.white70),
-            onPressed: activePly < _engine.ply ? () => _jumpToPly(activePly + 1) : null,
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// Full 2-column Lichess-style Move History card for Wide Web / Landscape right panel.
   Widget _buildDesktopMoveHistoryPanel() {
-    final activePly = _viewingPly ?? _engine.ply;
-    final int numPairs = (_engine.history.length + 1) ~/ 2;
+    final rows = <List<MoveRecord>>[];
+    for (int i = 0; i < _engine.history.length; i += 2) {
+      rows.add(
+        _engine.history.sublist(i, min(i + 2, _engine.history.length)),
+      );
+    }
+
     return Container(
+      padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: const Color(0xFF1E293B),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFF334155), width: 1.2),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF334155)),
       ),
-      padding: const EdgeInsets.all(10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1355,81 +2956,79 @@ class _SessionScreenState extends State<SessionScreen> {
             children: [
               const Icon(Icons.history, size: 15, color: Color(0xFF06B6D4)),
               const SizedBox(width: 6),
-              const Text(
-                'Move History',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.white),
-              ),
-              const Spacer(),
-              Tooltip(
-                message: 'Copy PGN for Lichess Analysis',
-                child: InkWell(
-                  onTap: _engine.history.isEmpty ? null : _copyPgn,
-                  borderRadius: BorderRadius.circular(6),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.copy_all,
-                          size: 14,
-                          color: _engine.history.isEmpty ? Colors.white24 : const Color(0xFF06B6D4),
-                        ),
-                        const SizedBox(width: 3),
-                        Text(
-                          'PGN',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold,
-                            color: _engine.history.isEmpty ? Colors.white24 : const Color(0xFF06B6D4),
-                          ),
-                        ),
-                      ],
-                    ),
+              const Expanded(
+                child: Text(
+                  'Move History',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
                   ),
+                ),
+              ),
+              TextButton(
+                onPressed: _openEngineReview,
+                style: TextButton.styleFrom(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  minimumSize: Size.zero,
+                ),
+                child: Text(
+                  _reviewMode ? 'Reviewing' : 'Analyze',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF06B6D4),
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: _engine.history.isEmpty ? null : _copyPgn,
+                style: TextButton.styleFrom(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  minimumSize: Size.zero,
+                ),
+                child: const Text(
+                  'PGN',
+                  style: TextStyle(fontSize: 11, color: Colors.white70),
                 ),
               ),
             ],
           ),
-          const Divider(height: 12, color: Colors.white12),
+          const Divider(height: 8, color: Colors.white10),
           Expanded(
-            child: numPairs == 0
-                ? const Center(
+            child: rows.isEmpty
+                ? Center(
                     child: Text(
-                      'No moves yet',
-                      style: TextStyle(fontSize: 12, color: Colors.white38),
+                      _gameStatusMessage,
+                      textAlign: TextAlign.center,
+                      style:
+                          const TextStyle(fontSize: 11, color: Colors.white54),
                     ),
                   )
                 : ListView.builder(
-                    controller: _moveListScroll,
-                    itemCount: numPairs,
-                    itemBuilder: (context, pairIdx) {
-                      final wRec = _engine.history[pairIdx * 2];
-                      final bRec = (pairIdx * 2 + 1) < _engine.history.length
-                          ? _engine.history[pairIdx * 2 + 1]
-                          : null;
+                    itemCount: rows.length,
+                    itemBuilder: (_, idx) {
+                      final pair = rows[idx];
                       return Padding(
                         padding: const EdgeInsets.symmetric(vertical: 2),
                         child: Row(
                           children: [
                             SizedBox(
-                              width: 28,
+                              width: 26,
                               child: Text(
-                                '${pairIdx + 1}.',
+                                '${idx + 1}.',
                                 style: const TextStyle(
                                   fontSize: 11,
-                                  fontFamily: 'monospace',
                                   color: Colors.white38,
                                 ),
                               ),
                             ),
+                            Expanded(child: _desktopMoveCell(pair[0])),
                             Expanded(
-                              child: _buildMoveCell(wRec, isSelected: wRec.ply == activePly),
-                            ),
-                            const SizedBox(width: 4),
-                            Expanded(
-                              child: bRec != null
-                                  ? _buildMoveCell(bRec, isSelected: bRec.ply == activePly)
+                              child: pair.length > 1
+                                  ? _desktopMoveCell(pair[1])
                                   : const SizedBox.shrink(),
                             ),
                           ],
@@ -1438,17 +3037,28 @@ class _SessionScreenState extends State<SessionScreen> {
                     },
                   ),
           ),
-          const Divider(height: 10, color: Colors.white12),
+          const Divider(height: 6, color: Colors.white10),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceEvenly,
             children: [
-              _buildNavBtn(Icons.first_page, activePly > 0 ? () => _jumpToPly(0) : null),
-              _buildNavBtn(Icons.chevron_left, activePly > 0 ? () => _jumpToPly(activePly - 1) : null),
-              _buildNavBtn(
-                Icons.chevron_right,
-                activePly < _engine.ply ? () => _jumpToPly(activePly + 1) : null,
+              _scrubBtn(
+                  Icons.first_page, _activePly > 0 ? () => _jumpToPly(0) : null),
+              _scrubBtn(
+                Icons.chevron_left,
+                _activePly > 0 ? () => _jumpToPly(_activePly - 1) : null,
               ),
-              _buildNavBtn(Icons.last_page, activePly < _engine.ply ? () => _jumpToPly(null) : null),
+              _scrubBtn(
+                Icons.chevron_right,
+                _activePly < _engine.ply
+                    ? () => _jumpToPly(_activePly + 1)
+                    : null,
+              ),
+              _scrubBtn(
+                Icons.last_page,
+                _activePly < _engine.ply
+                    ? () => _jumpToPly(_engine.ply)
+                    : null,
+              ),
             ],
           ),
         ],
@@ -1456,130 +3066,119 @@ class _SessionScreenState extends State<SessionScreen> {
     );
   }
 
-  Widget _buildMoveCell(MoveRecord rec, {required bool isSelected}) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(5),
-      onTap: () => _jumpToPly(rec.ply == _engine.ply ? null : rec.ply),
+  Widget _desktopMoveCell(MoveRecord rec) {
+    final isSel = _activePly == rec.ply;
+    final rev = _reviewSummary?.entryForPly(rec.ply);
+    return GestureDetector(
+      onTap: () => _jumpToPly(rec.ply),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
         decoration: BoxDecoration(
-          color: isSelected
-              ? const Color(0xFF7C3AED).withValues(alpha: 0.35)
-              : Colors.transparent,
+          color: isSel ? const Color(0xFF7C3AED) : Colors.transparent,
           borderRadius: BorderRadius.circular(5),
         ),
-        child: Text(
-          rec.san,
-          style: TextStyle(
-            fontSize: 12,
-            fontFamily: 'monospace',
-            fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
-            color: isSelected ? Colors.white : Colors.white70,
-          ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              rec.san,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: isSel ? FontWeight.bold : FontWeight.w500,
+                color: Colors.white,
+              ),
+            ),
+            if (rev != null &&
+                rev.classification != MoveClassification.good) ...[
+              const SizedBox(width: 4),
+              Text(
+                rev.classification.symbol,
+                style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w900,
+                  color: rev.classification.color,
+                ),
+              ),
+            ],
+          ],
         ),
       ),
     );
   }
 
-  Widget _buildNavBtn(IconData icon, VoidCallback? onTap) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(6),
-      child: Padding(
-        padding: const EdgeInsets.all(4),
-        child: Icon(icon, size: 18, color: onTap != null ? Colors.white70 : Colors.white24),
-      ),
-    );
-  }
-
-  /// Full inline Lobby Chat panel for Wide Web / Landscape right column.
-  Widget _buildDesktopChatPanel() {
+  Widget _buildDesktopInlineChatPanel() {
     return Container(
+      padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: const Color(0xFF1E293B),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.purple.shade400.withValues(alpha: 0.7), width: 1.2),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.purple.shade400.withValues(alpha: 0.6)),
       ),
-      padding: const EdgeInsets.all(10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              const Icon(Icons.chat_bubble_outline, size: 14, color: Colors.purpleAccent),
-              const SizedBox(width: 6),
-              const Text(
-                'Lobby Chat',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.white),
-              ),
-              const Spacer(),
-              Text(
-                widget.roomId,
-                style: const TextStyle(fontSize: 10, color: Colors.white38, fontFamily: 'monospace'),
-              ),
-            ],
+          const Text(
+            'Lobby Chat',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+              color: Colors.white,
+            ),
           ),
-          const Divider(height: 12, color: Colors.white12),
+          const Divider(height: 8, color: Colors.white10),
           Expanded(
-            child: _messages.isEmpty
-                ? const Center(
-                    child: Text(
-                      'Say hello to your opponent...',
-                      style: TextStyle(fontSize: 11, color: Colors.white38),
-                    ),
-                  )
-                : ListView.builder(
-                    itemCount: _messages.length,
-                    reverse: true,
-                    itemBuilder: (context, index) {
-                      final msg = _messages[_messages.length - 1 - index];
-                      final isSelf = msg['user'] == 'You';
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 3),
-                        child: Text.rich(
-                          TextSpan(
-                            children: [
-                              TextSpan(
-                                text: "${msg['user']}: ",
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 11,
-                                  color: isSelf
-                                      ? const Color(0xFF06B6D4)
-                                      : Colors.purpleAccent,
-                                ),
-                              ),
-                              TextSpan(
-                                text: msg['msg'] ?? '',
-                                style: const TextStyle(fontSize: 11, color: Colors.white70),
-                              ),
-                            ],
+            child: ListView.builder(
+              reverse: true,
+              itemCount: _messages.length,
+              itemBuilder: (_, i) {
+                final msg = _messages[_messages.length - 1 - i];
+                final isSelf = msg['user'] == 'You';
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Text.rich(
+                    TextSpan(
+                      children: [
+                        TextSpan(
+                          text: '${msg['user']}: ',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 11,
+                            color: isSelf
+                                ? const Color(0xFF06B6D4)
+                                : Colors.purpleAccent,
                           ),
                         ),
-                      );
-                    },
+                        TextSpan(
+                          text: msg['msg'] ?? '',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Colors.white70,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
+                );
+              },
+            ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           Row(
             children: [
               Expanded(
                 child: TextField(
                   controller: _chatInputController,
-                  onSubmitted: (_) => _sendChatMessage(),
                   style: const TextStyle(fontSize: 12, color: Colors.white),
+                  onSubmitted: (_) => _sendChatMessage(),
                   decoration: InputDecoration(
-                    hintText: 'Message opponent...',
+                    hintText: 'Message...',
                     hintStyle: const TextStyle(fontSize: 11, color: Colors.white38),
-                    isDense: true,
                     filled: true,
                     fillColor: const Color(0xFF0F172A),
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 8),
                     border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      borderSide: const BorderSide(color: Color(0xFF334155)),
-                    ),
-                    enabledBorder: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(8),
                       borderSide: const BorderSide(color: Color(0xFF334155)),
                     ),
@@ -1587,18 +3186,14 @@ class _SessionScreenState extends State<SessionScreen> {
                 ),
               ),
               const SizedBox(width: 6),
-              SizedBox(
-                width: 36,
-                height: 36,
-                child: ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    padding: EdgeInsets.zero,
-                    backgroundColor: const Color(0xFF7C3AED),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                  ),
-                  onPressed: _sendChatMessage,
-                  child: const Icon(Icons.send, size: 16, color: Colors.white),
+              IconButton.filled(
+                style: IconButton.styleFrom(
+                  backgroundColor: const Color(0xFF7C3AED),
+                  padding: const EdgeInsets.all(8),
+                  minimumSize: const Size(34, 34),
                 ),
+                icon: const Icon(Icons.send, size: 15, color: Colors.white),
+                onPressed: _sendChatMessage,
               ),
             ],
           ),
@@ -1607,782 +3202,225 @@ class _SessionScreenState extends State<SessionScreen> {
     );
   }
 
-  Widget _buildMediaControlBar({bool compact = false}) {
-    final double gap = compact ? 10 : 16;
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        _buildToolbarButton(
-          icon: _micMuted ? Icons.mic_off : Icons.mic,
-          activeColor: _micMuted ? Colors.red : const Color(0xFF7C3AED),
-          onTap: _toggleMic,
-          size: compact ? 42 : 48,
-        ),
-        SizedBox(width: gap),
-        _buildToolbarButton(
-          icon: _cameraOn ? Icons.videocam : Icons.videocam_off,
-          activeColor: _cameraOn ? const Color(0xFF06B6D4) : Colors.red,
-          onTap: _toggleCamera,
-          size: compact ? 42 : 48,
-        ),
-        SizedBox(width: gap),
-        _buildToolbarButton(
-          icon: Icons.palette_outlined,
-          activeColor: const Color(0xFF38BDF8),
-          onTap: _openBoardThemeSheet,
-          size: compact ? 42 : 48,
-        ),
-        SizedBox(width: gap),
-        _buildToolbarButton(
-          icon: Icons.call_end,
-          activeColor: Colors.red,
-          onTap: () => Navigator.pop(context),
-          size: compact ? 42 : 48,
-        ),
-        SizedBox(width: gap),
-        _buildToolbarButton(
-          icon: Icons.more_horiz,
-          activeColor: _showPopover ? const Color(0xFF06B6D4) : const Color(0xFF475569),
-          onTap: () => setState(() => _showPopover = !_showPopover),
-          size: compact ? 42 : 48,
-        ),
-      ],
-    );
-  }
+  /// Chat Overlay Bottom Sheet (EXACTLY as described in user's mockup:
+  /// opens from bottom over the display, easily dismissed by tapping anywhere outside OR cross button!)
+  void _openChatBottomSheet() {
+    setState(() {
+      _unreadChatCount = 0;
+      _chatSheetOpen = true;
+    });
 
-  /// 3-Column Pro Studio layout for wide Desktop Web / Landscape tablets.
-  Widget _buildWideLandscapeArena(double totalWidth, double totalHeight) {
-    final bool showLeftPanel = _showOpponentFeed || _showLocalFeed;
-    final double leftWidth =
-        showLeftPanel ? (totalWidth * _leftColFrac).clamp(210.0, totalWidth * 0.38) : 0.0;
-    final double rightWidth =
-        (totalWidth * _rightColFrac).clamp(240.0, totalWidth * 0.36);
-
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 1680),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // LEFT COLUMN: Full uncropped Opponent + Local WebRTC Video Streams
-              if (showLeftPanel) ...[
-                SizedBox(
-                  width: leftWidth,
-                  child: LayoutBuilder(
-                    builder: (context, colConstraints) {
-                      final double h = colConstraints.maxHeight;
-                      final double oppH = _showLocalFeed
-                          ? (h - 12) * _leftVideoSplitFrac
-                          : h;
-                      final double locH = _showOpponentFeed
-                          ? (h - 12) * (1.0 - _leftVideoSplitFrac)
-                          : h;
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          if (_showOpponentFeed)
-                            SizedBox(
-                              height: max(80.0, oppH),
-                              child: _buildVideoFeed(
-                                label: 'Opponent · ${_transport.badgeLabel}',
-                                activeColor: _transport.mode == TransportMode.p2pDirect
-                                    ? Colors.greenAccent
-                                    : _transport.mode == TransportMode.livekitCloud
-                                        ? const Color(0xFF06B6D4)
-                                        : Colors.white,
-                                cameraActive: _transport.hasRemoteVideo,
-                                videoWidget: _transport.buildRemoteVideoView(),
-                                isMuted: _opponentMuted,
-                              ),
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      isDismissible: true,
+      enableDrag: true,
+      barrierColor: Colors.black54,
+      backgroundColor: Colors.transparent,
+      builder: (BuildContext ctx) {
+        return StatefulBuilder(
+          builder: (BuildContext ctx, StateSetter modalState) {
+            return Center(
+              heightFactor: 1.0,
+              child: Material(
+                color: const Color(0xFF1E293B),
+                borderRadius:
+                    const BorderRadius.vertical(top: Radius.circular(20)),
+                clipBehavior: Clip.antiAlias,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 560),
+                  child: Padding(
+                    padding: EdgeInsets.only(
+                      bottom: MediaQuery.of(ctx).viewInsets.bottom + 14,
+                      left: 16,
+                      right: 16,
+                      top: 12,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Center(
+                          child: Container(
+                            width: 38,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: Colors.white24,
+                              borderRadius: BorderRadius.circular(2),
                             ),
-                          if (_showOpponentFeed && _showLocalFeed)
-                            GestureDetector(
-                              behavior: HitTestBehavior.translucent,
-                              onVerticalDragUpdate: (d) {
-                                setState(() {
-                                  _leftVideoSplitFrac =
-                                      (_leftVideoSplitFrac + d.delta.dy / max(1.0, h))
-                                          .clamp(0.25, 0.75);
-                                });
-                              },
-                              child: SizedBox(
-                                height: 12,
-                                child: Center(
-                                  child: Container(
-                                    width: 44,
-                                    height: 4,
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFF475569),
-                                      borderRadius: BorderRadius.circular(2),
-                                    ),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Row(
+                              children: [
+                                const Icon(
+                                  Icons.chat_bubble_outline,
+                                  size: 18,
+                                  color: Color(0xFFEC4899),
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  _isBotMode
+                                      ? 'Bot Coach Chat'
+                                      : 'Match Chat · ${widget.roomId}',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 15,
+                                    color: Colors.white,
                                   ),
                                 ),
-                              ),
+                              ],
                             ),
-                          if (_showLocalFeed)
-                            Expanded(
-                              child: SizedBox(
-                                height: max(80.0, locH),
-                                child: _buildVideoFeed(
-                                  label: 'Local Feed',
-                                  activeColor: const Color(0xFF06B6D4),
-                                  cameraActive: _cameraOn && _transport.hasLocalVideo,
-                                  videoWidget: _transport.buildLocalVideoView(),
-                                ),
-                              ),
-                            ),
-                        ],
-                      );
-                    },
-                  ),
-                ),
-                // Left vertical resize drag handle
-                GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onHorizontalDragUpdate: (d) {
-                    setState(() {
-                      _leftColFrac =
-                          (_leftColFrac + d.delta.dx / max(1.0, totalWidth))
-                              .clamp(0.18, 0.36);
-                    });
-                  },
-                  child: SizedBox(
-                    width: 12,
-                    child: Center(
-                      child: Container(
-                        width: 4,
-                        height: 44,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF475569),
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-
-              // CENTER COLUMN: Huge Lichess Chessboard + Clocks + Captured Pieces + Controls
-              Expanded(
-                child: Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF1E293B),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                      color: Colors.green.shade400.withValues(alpha: 0.7),
-                      width: 1.4,
-                    ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      _buildPlayerProfileRow(
-                        name: 'Opponent (${_isUserWhite ? "BLACK" : "WHITE"})',
-                        playerSide: _mySide.opposite,
-                        timer: _isUserWhite ? _displayBlackTime : _displayWhiteTime,
-                        isActive: !_isUserTurn && _isClockRunning,
-                        color: Colors.purpleAccent,
-                        middleWidget: _buildRoomCodePill(),
-                      ),
-                      const SizedBox(height: 6),
-                      _buildStatusStrip(),
-                      const SizedBox(height: 8),
-                      Expanded(child: _buildLichessBoard()),
-                      const SizedBox(height: 8),
-                      _buildPlayerProfileRow(
-                        name: 'You (${_isUserWhite ? "WHITE" : "BLACK"})',
-                        playerSide: _mySide,
-                        timer: _isUserWhite ? _displayWhiteTime : _displayBlackTime,
-                        isActive: _isUserTurn && _isClockRunning,
-                        color: const Color(0xFF06B6D4),
-                        middleWidget: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _buildDesktopActionChip(
-                              icon: Icons.flag,
-                              label: 'Resign',
-                              color: Colors.redAccent,
-                              onTap: _isGameOver ? null : _resign,
-                            ),
-                            const SizedBox(width: 6),
-                            _buildDesktopActionChip(
-                              icon: Icons.handshake,
-                              label: 'Draw',
-                              color: Colors.amber,
-                              onTap: _isGameOver ? null : _offerDraw,
-                            ),
-                            const SizedBox(width: 6),
-                            _buildDesktopActionChip(
-                              icon: Icons.flip,
-                              label: 'Flip',
-                              color: Colors.lightBlueAccent,
-                              onTap: () => setState(() {
-                                _boardOrientation = _boardOrientation.opposite;
-                              }),
+                            IconButton(
+                              tooltip: 'Close chat',
+                              icon:
+                                  const Icon(Icons.close, color: Colors.white70),
+                              onPressed: () => Navigator.pop(ctx),
                             ),
                           ],
                         ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-
-              // Right vertical resize drag handle
-              GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onHorizontalDragUpdate: (d) {
-                  setState(() {
-                    _rightColFrac =
-                        (_rightColFrac - d.delta.dx / max(1.0, totalWidth))
-                            .clamp(0.18, 0.36);
-                  });
-                },
-                child: SizedBox(
-                  width: 12,
-                  child: Center(
-                    child: Container(
-                      width: 4,
-                      height: 44,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF475569),
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-
-              // RIGHT COLUMN: Move History + Live Inline Lobby Chat + Media Toolbar
-              SizedBox(
-                width: rightWidth,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      flex: _showChat ? 4 : 10,
-                      child: _buildDesktopMoveHistoryPanel(),
-                    ),
-                    if (_showChat) ...[
-                      const SizedBox(height: 10),
-                      Expanded(flex: 6, child: _buildDesktopChatPanel()),
-                    ],
-                    const SizedBox(height: 10),
-                    Container(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF1E293B),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: const Color(0xFF334155)),
-                      ),
-                      child: _buildMediaControlBar(compact: true),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDesktopActionChip({
-    required IconData icon,
-    required String label,
-    required Color color,
-    required VoidCallback? onTap,
-  }) {
-    final disabled = onTap == null;
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-        decoration: BoxDecoration(
-          color: disabled
-              ? Colors.white.withValues(alpha: 0.04)
-              : color.withValues(alpha: 0.14),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: disabled ? Colors.white12 : color.withValues(alpha: 0.6),
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 13, color: disabled ? Colors.white24 : color),
-            const SizedBox(width: 4),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-                color: disabled ? Colors.white24 : Colors.white,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// Vertical Portrait / Mobile layout with drag-to-resize sliders.
-  Widget _buildPortraitArena(double totalWidth, double totalHeight) {
-    final bool isPortrait = totalHeight >= totalWidth;
-    final double netHeight = max(0.0, totalHeight - 72 - 24);
-
-    if (_opponentHeight == null ||
-        _lastNetHeight != netHeight ||
-        _lastTotalWidth != totalWidth) {
-      _opponentHeight = netHeight * 0.22;
-      _bottomHeight = netHeight * 0.24;
-      _userVideoWidth = totalWidth * 0.45;
-      _lastNetHeight = netHeight;
-      _lastTotalWidth = totalWidth;
-    }
-
-    _opponentHeight = _opponentHeight!.clamp(0.0, netHeight);
-    _bottomHeight = _bottomHeight!.clamp(0.0, netHeight);
-    _userVideoWidth = _userVideoWidth!.clamp(0.0, totalWidth);
-
-    final double currentOpponentHeight = _showOpponentFeed
-        ? (isPortrait
-            ? _opponentHeight!
-            : (_showChessButtons ? _opponentHeight! : netHeight * 0.16))
-        : 0.0;
-
-    final double currentBottomHeight = (_showLocalFeed || _showChat)
-        ? (isPortrait
-            ? _bottomHeight!
-            : (_showChessButtons ? _bottomHeight! : netHeight * 0.16))
-        : 0.0;
-
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 680),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // 1. OPPONENT VIDEO FEED
-            AnimatedContainer(
-              duration: const Duration(milliseconds: 300),
-              curve: Curves.fastOutSlowIn,
-              height: currentOpponentHeight,
-              clipBehavior: Clip.hardEdge,
-              decoration: const BoxDecoration(),
-              child: AnimatedOpacity(
-                duration: const Duration(milliseconds: 220),
-                opacity: _showOpponentFeed ? 1.0 : 0.0,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12.0),
-                  child: _buildVideoFeed(
-                    label: 'Opponent · ${_transport.badgeLabel}',
-                    activeColor: _transport.mode == TransportMode.p2pDirect
-                        ? Colors.greenAccent
-                        : _transport.mode == TransportMode.livekitCloud
-                            ? const Color(0xFF06B6D4)
-                            : Colors.white,
-                    cameraActive: _transport.hasRemoteVideo,
-                    height: currentOpponentHeight,
-                    width: totalWidth - 24,
-                    videoWidget: _transport.buildRemoteVideoView(),
-                    isMuted: _opponentMuted,
-                  ),
-                ),
-              ),
-            ),
-
-            // HORIZONTAL SLIDER 1
-            AnimatedContainer(
-              duration: const Duration(milliseconds: 300),
-              height: _showOpponentFeed ? 12.0 : 0.0,
-              clipBehavior: Clip.hardEdge,
-              decoration: const BoxDecoration(),
-              child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onVerticalDragUpdate: (details) {
-                  setState(() {
-                    final newH = _opponentHeight! + details.delta.dy;
-                    final rem = netHeight -
-                        newH -
-                        ((_showLocalFeed || _showChat) ? _bottomHeight! : 0.0);
-                    if (newH > 60 && rem > 190) {
-                      _opponentHeight = newH;
-                    }
-                  });
-                },
-                child: Center(
-                  child: Container(
-                    width: 48,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF475569),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-
-            // 2. LICHESS CHESSBOARD CARD
-            Expanded(
-              child: Container(
-                margin: EdgeInsets.symmetric(
-                  horizontal: _showChessButtons ? 12.0 : 4.0,
-                ),
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1E293B),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: Colors.green.shade400, width: 1.5),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _buildPlayerProfileRow(
-                      name: 'Opponent (${_isUserWhite ? "BLACK" : "WHITE"})',
-                      playerSide: _mySide.opposite,
-                      timer: _isUserWhite ? _displayBlackTime : _displayWhiteTime,
-                      isActive: !_isUserTurn && _isClockRunning,
-                      color: Colors.purple,
-                      middleWidget: _buildRoomCodePill(),
-                    ),
-                    const SizedBox(height: 3),
-                    _buildStatusStrip(),
-                    const SizedBox(height: 4),
-                    Expanded(
-                      child: LayoutBuilder(
-                        builder: (context, chessBoxConstraints) {
-                          final bool isCompact = chessBoxConstraints.maxHeight < 280;
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Expanded(child: _buildLichessBoard()),
-                              if (_engine.history.isNotEmpty) ...[
-                                const SizedBox(height: 4),
-                                _buildCompactMoveRibbon(),
-                              ],
-                              AnimatedContainer(
-                                duration: const Duration(milliseconds: 280),
-                                curve: Curves.easeInOut,
-                                height: _showChessButtons
-                                    ? (isCompact ? 50.0 : 68.0)
-                                    : 0.0,
-                                clipBehavior: Clip.hardEdge,
-                                decoration: const BoxDecoration(),
-                                child: SingleChildScrollView(
-                                  scrollDirection: Axis.horizontal,
-                                  child: ConstrainedBox(
-                                    constraints: BoxConstraints(
-                                      minWidth: chessBoxConstraints.maxWidth,
-                                    ),
-                                    child: Row(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      children: [
-                                        BubbleButton(
-                                          icon: Icons.flag,
-                                          label: 'Resign',
-                                          color: Colors.red,
-                                          onTap: _resign,
-                                          compact: isCompact,
-                                        ),
-                                        SizedBox(width: isCompact ? 14 : 20),
-                                        BubbleButton(
-                                          icon: Icons.handshake,
-                                          label: 'Draw',
-                                          color: Colors.amber,
-                                          onTap: _offerDraw,
-                                          compact: isCompact,
-                                        ),
-                                        SizedBox(width: isCompact ? 14 : 20),
-                                        BubbleButton(
-                                          icon: Icons.flip,
-                                          label: 'Flip',
-                                          color: Colors.blue,
-                                          onTap: () => setState(() {
-                                            _boardOrientation =
-                                                _boardOrientation.opposite;
-                                          }),
-                                          compact: isCompact,
-                                        ),
-                                        if (_engine.history.isNotEmpty) ...[
-                                          SizedBox(width: isCompact ? 14 : 20),
-                                          BubbleButton(
-                                            icon: Icons.copy_all,
-                                            label: 'PGN',
-                                            color: const Color(0xFF06B6D4),
-                                            onTap: _copyPgn,
-                                            compact: isCompact,
-                                          ),
-                                        ],
-                                      ],
+                        const Divider(color: Colors.white12, height: 1),
+                        SizedBox(
+                          height: 240,
+                          child: _messages.isEmpty
+                              ? const Center(
+                                  child: Text(
+                                    'Say hello to your opponent!',
+                                    style: TextStyle(
+                                      color: Colors.white38,
+                                      fontSize: 13,
                                     ),
                                   ),
-                                ),
-                              ),
-                            ],
-                          );
-                        },
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    _buildPlayerProfileRow(
-                      name: 'You (${_isUserWhite ? "WHITE" : "BLACK"})',
-                      playerSide: _mySide,
-                      timer: _isUserWhite ? _displayWhiteTime : _displayBlackTime,
-                      isActive: _isUserTurn && _isClockRunning,
-                      color: const Color(0xFF06B6D4),
-                      middleWidget: BubbleButton(
-                        icon: Icons.keyboard_arrow_down,
-                        label: _showChessButtons ? 'Hide' : 'Show',
-                        color: const Color(0xFF64748B),
-                        onTap: () =>
-                            setState(() => _showChessButtons = !_showChessButtons),
-                        compact: true,
-                        rotateTurns: _showChessButtons ? 0.0 : 0.5,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-
-            // HORIZONTAL SLIDER 2
-            AnimatedContainer(
-              duration: const Duration(milliseconds: 300),
-              height: (_showLocalFeed || _showChat) ? 12.0 : 0.0,
-              clipBehavior: Clip.hardEdge,
-              decoration: const BoxDecoration(),
-              child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onVerticalDragUpdate: (details) {
-                  setState(() {
-                    final newBottom = _bottomHeight! - details.delta.dy;
-                    final rem = netHeight -
-                        (_showOpponentFeed ? _opponentHeight! : 0.0) -
-                        newBottom;
-                    if (newBottom > 60 && rem > 190) {
-                      _bottomHeight = newBottom;
-                    }
-                  });
-                },
-                child: Center(
-                  child: Container(
-                    width: 48,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF475569),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-
-            // 3. BOTTOM SECTION: Local Video + Mini Lobby Chat
-            AnimatedContainer(
-              duration: const Duration(milliseconds: 300),
-              curve: Curves.fastOutSlowIn,
-              height: currentBottomHeight,
-              clipBehavior: Clip.hardEdge,
-              decoration: const BoxDecoration(),
-              child: AnimatedOpacity(
-                duration: const Duration(milliseconds: 220),
-                opacity: (_showLocalFeed || _showChat) ? 1.0 : 0.0,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12.0),
-                  child: Row(
-                    children: [
-                      AnimatedContainer(
-                        duration: const Duration(milliseconds: 300),
-                        width: _showLocalFeed
-                            ? (_showChat ? _userVideoWidth! : (totalWidth - 24))
-                            : 0.0,
-                        height: currentBottomHeight,
-                        clipBehavior: Clip.hardEdge,
-                        decoration: const BoxDecoration(),
-                        child: AnimatedOpacity(
-                          duration: const Duration(milliseconds: 220),
-                          opacity: _showLocalFeed ? 1.0 : 0.0,
-                          child: _buildVideoFeed(
-                            label: 'Local Feed',
-                            activeColor: const Color(0xFF06B6D4),
-                            cameraActive: _cameraOn && _transport.hasLocalVideo,
-                            height: currentBottomHeight,
-                            width: _showChat ? _userVideoWidth! : (totalWidth - 24),
-                            videoWidget: _transport.buildLocalVideoView(),
-                          ),
-                        ),
-                      ),
-                      AnimatedContainer(
-                        duration: const Duration(milliseconds: 300),
-                        width: (_showLocalFeed && _showChat) ? 12.0 : 0.0,
-                        height: currentBottomHeight,
-                        clipBehavior: Clip.hardEdge,
-                        decoration: const BoxDecoration(),
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.translucent,
-                          onHorizontalDragUpdate: (details) {
-                            setState(() {
-                              final newW = _userVideoWidth! + details.delta.dx;
-                              if (newW > 60 && totalWidth - newW > 110) {
-                                _userVideoWidth = newW;
-                              }
-                            });
-                          },
-                          child: Center(
-                            child: Container(
-                              width: 4,
-                              height: 32,
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF475569),
-                                borderRadius: BorderRadius.circular(2),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      AnimatedContainer(
-                        duration: const Duration(milliseconds: 300),
-                        width: _showChat
-                            ? (_showLocalFeed
-                                ? max(0.0, totalWidth - 24 - _userVideoWidth! - 12)
-                                : (totalWidth - 24))
-                            : 0.0,
-                        height: currentBottomHeight,
-                        clipBehavior: Clip.hardEdge,
-                        decoration: const BoxDecoration(),
-                        child: AnimatedOpacity(
-                          duration: const Duration(milliseconds: 220),
-                          opacity: _showChat ? 1.0 : 0.0,
-                          child: Container(
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF1E293B),
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(
-                                color: Colors.purple.shade400,
-                                width: 1.4,
-                              ),
-                            ),
-                            padding: const EdgeInsets.all(8),
-                            child: Stack(
-                              children: [
-                                Column(
-                                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                                  children: [
-                                    Padding(
-                                      padding: const EdgeInsets.only(right: 22.0),
-                                      child: Row(
-                                        children: [
-                                          const Text(
-                                            'Lobby Chat',
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.bold,
-                                              color: Colors.white70,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 6),
-                                          Expanded(
-                                            child: Text(
-                                              widget.roomId,
-                                              textAlign: TextAlign.right,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                fontSize: 9,
-                                                color: Colors.white30,
-                                                fontFamily: 'monospace',
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    const Divider(height: 8, color: Colors.white10),
-                                    Expanded(
-                                      child: ListView.builder(
-                                        itemCount: _messages.length,
-                                        reverse: true,
-                                        itemBuilder: (context, index) {
-                                          final msg = _messages[_messages.length - 1 - index];
-                                          final isSelf = msg['user'] == 'You';
-                                          return Padding(
-                                            padding: const EdgeInsets.symmetric(vertical: 2.0),
-                                            child: Text.rich(
+                                )
+                              : ListView.builder(
+                                  reverse: true,
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 8),
+                                  itemCount: _messages.length,
+                                  itemBuilder: (_, index) {
+                                    final msg =
+                                        _messages[_messages.length - 1 - index];
+                                    final isSelf = msg['user'] == 'You';
+                                    return Align(
+                                      alignment: isSelf
+                                          ? Alignment.centerRight
+                                          : Alignment.centerLeft,
+                                      child: Container(
+                                        margin: const EdgeInsets.symmetric(
+                                            vertical: 3),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: isSelf
+                                              ? const Color(0xFF7C3AED)
+                                                  .withValues(alpha: 0.35)
+                                              : const Color(0xFF0F172A),
+                                          borderRadius:
+                                              BorderRadius.circular(10),
+                                        ),
+                                        child: Text.rich(
+                                          TextSpan(
+                                            children: [
                                               TextSpan(
-                                                children: [
-                                                  TextSpan(
-                                                    text: "${msg['user']}: ",
-                                                    style: TextStyle(
-                                                      fontWeight: FontWeight.bold,
-                                                      fontSize: 10,
-                                                      color: isSelf
-                                                          ? const Color(0xFF06B6D4)
-                                                          : Colors.purpleAccent,
-                                                    ),
-                                                  ),
-                                                  TextSpan(
-                                                    text: msg['msg'] ?? '',
-                                                    style: const TextStyle(
-                                                      fontSize: 10,
-                                                      color: Colors.white70,
-                                                    ),
-                                                  ),
-                                                ],
+                                                text: '${msg['user']}: ',
+                                                style: TextStyle(
+                                                  fontWeight: FontWeight.bold,
+                                                  fontSize: 12,
+                                                  color: isSelf
+                                                      ? const Color(0xFF06B6D4)
+                                                      : Colors.purpleAccent,
+                                                ),
                                               ),
-                                            ),
-                                          );
-                                        },
+                                              TextSpan(
+                                                text: msg['msg'] ?? '',
+                                                style: const TextStyle(
+                                                  color: Colors.white,
+                                                  fontSize: 12,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
                                       ),
-                                    ),
-                                  ],
+                                    );
+                                  },
                                 ),
-                                Positioned(
-                                  top: 0,
-                                  right: 0,
-                                  child: GestureDetector(
-                                    onTap: _showExpandedChat,
-                                    child: Container(
-                                      width: 18,
-                                      height: 18,
-                                      decoration: const BoxDecoration(
-                                        color: Colors.grey,
-                                        shape: BoxShape.circle,
-                                      ),
-                                      child: const Icon(
-                                        Icons.open_in_full,
-                                        size: 10,
-                                        color: Colors.black,
-                                      ),
-                                    ),
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _chatInputController,
+                                style: const TextStyle(color: Colors.white),
+                                onSubmitted: (_) {
+                                  if (_chatInputController.text
+                                      .trim()
+                                      .isNotEmpty) {
+                                    _sendChatMessage();
+                                    modalState(() {});
+                                  }
+                                },
+                                decoration: InputDecoration(
+                                  hintText: 'Type a message...',
+                                  hintStyle:
+                                      const TextStyle(color: Colors.white38),
+                                  filled: true,
+                                  fillColor: const Color(0xFF0F172A),
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 10,
                                   ),
                                 ),
-                              ],
+                              ),
                             ),
-                          ),
+                            const SizedBox(width: 8),
+                            ElevatedButton(
+                              onPressed: () {
+                                if (_chatInputController.text
+                                    .trim()
+                                    .isNotEmpty) {
+                                  _sendChatMessage();
+                                  modalState(() {});
+                                }
+                              },
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: const Color(0xFF7C3AED),
+                                foregroundColor: Colors.white,
+                                padding: const EdgeInsets.all(14),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                              ),
+                              child: const Icon(Icons.send, size: 18),
+                            ),
+                          ],
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
-
-            const SizedBox(height: 8),
-
-            // 4. SESSION CONTROL BAR
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8.0),
-              child: _buildMediaControlBar(),
-            ),
-          ],
-        ),
-      ),
-    );
+            );
+          },
+        );
+      },
+    ).whenComplete(() {
+      if (mounted) {
+        setState(() {
+          _chatSheetOpen = false;
+          _unreadChatCount = 0;
+        });
+      }
+    });
   }
 
   @override
@@ -2399,7 +3437,7 @@ class _SessionScreenState extends State<SessionScreen> {
               ),
               SizedBox(height: 24),
               Text(
-                'Connecting to Chess Stream room...',
+                'Connecting to Chess Stream Arena...',
                 style: TextStyle(
                   fontSize: 16,
                   color: Color(0xFF94A3B8),
@@ -2421,14 +3459,18 @@ class _SessionScreenState extends State<SessionScreen> {
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                const Icon(Icons.error_outline, color: Colors.redAccent, size: 64),
-                const SizedBox(height: 24),
+                const Icon(
+                  Icons.error_outline,
+                  color: Colors.redAccent,
+                  size: 64,
+                ),
+                const SizedBox(height: 20),
                 Text(
                   _connectionError!,
                   textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 16, color: Colors.white),
+                  style: const TextStyle(fontSize: 15, color: Colors.white),
                 ),
-                const SizedBox(height: 24),
+                const SizedBox(height: 22),
                 ElevatedButton(
                   onPressed: () => Navigator.pop(context),
                   style: ElevatedButton.styleFrom(
@@ -2451,17 +3493,30 @@ class _SessionScreenState extends State<SessionScreen> {
           builder: (context, constraints) {
             final double totalWidth = constraints.maxWidth;
             final double totalHeight = constraints.maxHeight;
-            final bool isWideLandscape =
+            final bool isWideDesktop =
                 totalWidth >= 900 && totalWidth > totalHeight;
+            final bool isMobileLandscape =
+                !isWideDesktop && totalWidth > totalHeight;
 
             return Stack(
               children: [
-                if (isWideLandscape)
-                  _buildWideLandscapeArena(totalWidth, totalHeight)
-                else
-                  _buildPortraitArena(min(totalWidth, 680.0), totalHeight),
+                // ALWAYS MOUNT hidden Direct P2P remote audio element so Web voice
+                // stays 100% loud & active even when opponent camera is off/hidden!
+                if (_transport != null)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    child: _transport!.buildHiddenRemoteAudioWidget(),
+                  ),
 
-                // CUSTOM POPOVER MENU OVERLAY
+                if (isWideDesktop)
+                  _buildWideDesktopArena(totalWidth, totalHeight)
+                else if (isMobileLandscape)
+                  _buildMobileLandscapeArena(totalWidth, totalHeight)
+                else
+                  _buildMobilePortraitArena(totalWidth, totalHeight),
+
+                // CUSTOM POPOVER MENU (Connection Mode, Board Theme, Engine Settings, Feeds)
                 if (_showPopover) ...[
                   Positioned.fill(
                     child: GestureDetector(
@@ -2471,64 +3526,111 @@ class _SessionScreenState extends State<SessionScreen> {
                     ),
                   ),
                   Positioned(
-                    bottom: isWideLandscape ? 72 : 66,
-                    right: isWideLandscape
-                        ? 20
-                        : max(16.0, (totalWidth - min(totalWidth, 680.0)) / 2 + 16),
+                    bottom: 60,
+                    right: 12,
                     child: Material(
                       color: Colors.transparent,
                       child: CustomPaint(
                         painter: SpeechBubblePainter(
                           color: const Color(0xFF1E293B),
                           borderColor: const Color(0xFF334155),
-                          arrowX: 185,
+                          arrowX: 200,
                           arrowWidth: 16,
                           arrowHeight: 10,
                           borderRadius: 12,
                         ),
                         child: Container(
-                          width: 224,
+                          width: 248,
                           padding: const EdgeInsets.only(top: 8, bottom: 18),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
+                              if (!_isBotMode && _transport != null) ...[
+                                _buildPopoverItem(
+                                  icon: Icons.bolt,
+                                  name: _transport!.forceP2P
+                                      ? 'Force P2P Only: ON (24h)'
+                                      : 'Force P2P Only: OFF',
+                                  isActive: _transport!.forceP2P,
+                                  onTap: () {
+                                    _transport!.setForceP2P(
+                                      !_transport!.forceP2P,
+                                    );
+                                    setState(() {});
+                                  },
+                                ),
+                                const Divider(height: 1, color: Colors.white10),
+                                _buildPopoverItem(
+                                  icon: Icons.refresh,
+                                  name: 'Retry Direct P2P Now',
+                                  isActive: true,
+                                  onTap: () {
+                                    setState(() => _showPopover = false);
+                                    unawaited(_transport!.retryDirectP2P());
+                                  },
+                                ),
+                                const Divider(height: 1, color: Colors.white10),
+                                _buildPopoverItem(
+                                  icon: _opponentMuted
+                                      ? Icons.volume_off
+                                      : Icons.volume_up,
+                                  name: 'Mute Opponent Voice',
+                                  isActive: _opponentMuted,
+                                  onTap: _toggleOpponentMute,
+                                ),
+                                const Divider(height: 1, color: Colors.white10),
+                              ],
                               _buildPopoverItem(
                                 icon: _showOpponentFeed
                                     ? Icons.visibility
                                     : Icons.visibility_off,
-                                name: 'Opponent Video',
+                                name: _isBotMode
+                                    ? 'Bot Emoji Feed'
+                                    : 'Opponent Video',
                                 isActive: _showOpponentFeed,
-                                onTap: () => setState(
-                                    () => _showOpponentFeed = !_showOpponentFeed),
-                              ),
-                              const Divider(height: 1, color: Colors.white10),
-                              _buildPopoverItem(
-                                icon: _opponentMuted
-                                    ? Icons.volume_off
-                                    : Icons.volume_up,
-                                name: 'Mute Opponent',
-                                isActive: _opponentMuted,
-                                onTap: _toggleOpponentMute,
+                                onTap: () => setState(() =>
+                                    _showOpponentFeed = !_showOpponentFeed),
                               ),
                               const Divider(height: 1, color: Colors.white10),
                               _buildPopoverItem(
                                 icon: _showLocalFeed
                                     ? Icons.visibility
                                     : Icons.visibility_off,
-                                name: 'Local Video',
+                                name: _isBotMode ? 'Coach Panel' : 'Local Video',
                                 isActive: _showLocalFeed,
                                 onTap: () => setState(
                                     () => _showLocalFeed = !_showLocalFeed),
                               ),
                               const Divider(height: 1, color: Colors.white10),
                               _buildPopoverItem(
-                                icon: _showChat
-                                    ? Icons.visibility
-                                    : Icons.visibility_off,
-                                name: 'Lobby Chat',
-                                isActive: _showChat,
-                                onTap: () =>
-                                    setState(() => _showChat = !_showChat),
+                                icon: Icons.analytics_outlined,
+                                name: _reviewMode
+                                    ? 'Exit Engine Review'
+                                    : 'Engine Review & Lines',
+                                isActive: _reviewMode,
+                                onTap: () {
+                                  setState(() => _showPopover = false);
+                                  if (_reviewMode) {
+                                    setState(() {
+                                      _reviewMode = false;
+                                      _viewingPly = null;
+                                      _syncBoardController(animate: false);
+                                    });
+                                  } else {
+                                    unawaited(_openEngineReview());
+                                  }
+                                },
+                              ),
+                              const Divider(height: 1, color: Colors.white10),
+                              _buildPopoverItem(
+                                icon: Icons.psychology_outlined,
+                                name:
+                                    'Engine Settings (D${_boardPrefs.engineDepth}/${_boardPrefs.engineMultiPv}L)',
+                                isActive: true,
+                                onTap: () {
+                                  setState(() => _showPopover = false);
+                                  _openBoardThemeSheet(focusEngine: true);
+                                },
                               ),
                               const Divider(height: 1, color: Colors.white10),
                               _buildPopoverItem(
@@ -2540,6 +3642,18 @@ class _SessionScreenState extends State<SessionScreen> {
                                   _openBoardThemeSheet();
                                 },
                               ),
+                              if (_engine.history.isNotEmpty) ...[
+                                const Divider(height: 1, color: Colors.white10),
+                                _buildPopoverItem(
+                                  icon: Icons.copy_all,
+                                  name: 'Copy Match PGN',
+                                  isActive: true,
+                                  onTap: () {
+                                    setState(() => _showPopover = false);
+                                    unawaited(_copyPgn());
+                                  },
+                                ),
+                              ],
                             ],
                           ),
                         ),
@@ -2564,7 +3678,7 @@ class _SessionScreenState extends State<SessionScreen> {
     return InkWell(
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 11.0),
+        padding: const EdgeInsets.symmetric(horizontal: 14.0, vertical: 10.0),
         child: Row(
           children: [
             Icon(
@@ -2572,14 +3686,14 @@ class _SessionScreenState extends State<SessionScreen> {
               size: 16,
               color: isActive ? const Color(0xFF06B6D4) : Colors.white30,
             ),
-            const SizedBox(width: 12),
+            const SizedBox(width: 10),
             Expanded(
               child: Text(
                 name,
                 style: TextStyle(
-                  fontSize: 13,
+                  fontSize: 12.5,
                   fontWeight: FontWeight.w500,
-                  color: isActive ? Colors.white : Colors.white30,
+                  color: isActive ? Colors.white : Colors.white38,
                 ),
               ),
             ),
@@ -2588,147 +3702,6 @@ class _SessionScreenState extends State<SessionScreen> {
           ],
         ),
       ),
-    );
-  }
-
-  Widget _buildToolbarButton({
-    required IconData icon,
-    required Color activeColor,
-    required VoidCallback onTap,
-    double size = 48,
-  }) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(
-          color: activeColor.withValues(alpha: 0.2),
-          shape: BoxShape.circle,
-          border: Border.all(color: activeColor, width: 1.5),
-          boxShadow: [
-            BoxShadow(
-              color: activeColor.withValues(alpha: 0.12),
-              blurRadius: 8,
-            ),
-          ],
-        ),
-        child: Icon(icon, size: size * 0.45, color: Colors.white),
-      ),
-    );
-  }
-
-  void _showExpandedChat() {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: const Color(0xFF1E293B),
-      builder: (BuildContext context) {
-        return StatefulBuilder(
-          builder: (BuildContext context, StateSetter modalState) {
-            return Padding(
-              padding: EdgeInsets.only(
-                bottom: MediaQuery.of(context).viewInsets.bottom,
-                left: 16,
-                right: 16,
-                top: 16,
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text(
-                        'Lobby Conversation',
-                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.close),
-                        onPressed: () => Navigator.pop(context),
-                      ),
-                    ],
-                  ),
-                  const Divider(color: Colors.white10),
-                  SizedBox(
-                    height: 250,
-                    child: ListView.builder(
-                      itemCount: _messages.length,
-                      itemBuilder: (context, index) {
-                        final msg = _messages[index];
-                        final isSelf = msg['user'] == 'You';
-                        return Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 4.0),
-                          child: Text.rich(
-                            TextSpan(
-                              children: [
-                                TextSpan(
-                                  text: "${msg['user']}: ",
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                    color: isSelf
-                                        ? const Color(0xFF06B6D4)
-                                        : Colors.purpleAccent,
-                                  ),
-                                ),
-                                TextSpan(
-                                  text: msg['msg'] ?? '',
-                                  style: const TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 12.0),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _chatInputController,
-                            onSubmitted: (_) {
-                              if (_chatInputController.text.trim().isNotEmpty) {
-                                _sendChatMessage();
-                                modalState(() {});
-                              }
-                            },
-                            decoration: const InputDecoration(
-                              hintText: 'Send a message to opponent...',
-                              border: OutlineInputBorder(),
-                              contentPadding: EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 8,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        ElevatedButton(
-                          onPressed: () {
-                            if (_chatInputController.text.trim().isNotEmpty) {
-                              _sendChatMessage();
-                              modalState(() {});
-                            }
-                          },
-                          child: const Icon(Icons.send),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
-        );
-      },
     );
   }
 }

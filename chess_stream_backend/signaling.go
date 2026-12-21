@@ -22,15 +22,19 @@ var allowedSignalTypes = map[string]bool{
 	"offer":            true,
 	"answer":           true,
 	"ice":              true,
+	"ice_restart":      true,
+	"p2p_retry":        true,
 	"fallback_livekit": true,
+	"leave":            true,
 	"ping":             true,
 }
 
 type signalPeer struct {
-	conn    *websocket.Conn
-	guestID string
-	role    string
-	writeMu sync.Mutex
+	conn             *websocket.Conn
+	guestID          string
+	role             string
+	intentionalLeave bool
+	writeMu          sync.Mutex
 }
 
 func (p *signalPeer) writeJSON(v any) error {
@@ -57,6 +61,7 @@ func (p *signalPeer) writePing() error {
 type signalRoom struct {
 	host        *signalPeer
 	joiner      *signalPeer
+	everPaired  bool
 	msgCount    int
 	windowStart time.Time
 }
@@ -118,7 +123,12 @@ func (s *Server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 	}
 	sr := s.signals[roomID]
 	if sr != nil {
-		if (role == "host" && sr.host != nil) || (role == "joiner" && sr.joiner != nil) {
+		if role == "host" && sr.host != nil && sr.host.guestID != claims.Sub {
+			s.mu.Unlock()
+			writeError(w, http.StatusConflict, "Signaling slot already connected")
+			return
+		}
+		if role == "joiner" && sr.joiner != nil && sr.joiner.guestID != claims.Sub {
 			s.mu.Unlock()
 			writeError(w, http.StatusConflict, "Signaling slot already connected")
 			return
@@ -149,7 +159,8 @@ func (s *Server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 		role:    role,
 	}
 
-	var hostPeer, joinerPeer *signalPeer
+	var hostPeer, joinerPeer, replacedPeer *signalPeer
+	reconnected := false
 	s.mu.Lock()
 	if _, exists := s.rooms[roomID]; !exists {
 		s.mu.Unlock()
@@ -163,36 +174,53 @@ func (s *Server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 	}
 	if role == "host" {
 		if sr.host != nil {
-			s.mu.Unlock()
-			_ = conn.Close()
-			return
+			if sr.host.guestID != claims.Sub {
+				s.mu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			replacedPeer = sr.host
 		}
 		sr.host = peer
 	} else {
 		if sr.joiner != nil {
-			s.mu.Unlock()
-			_ = conn.Close()
-			return
+			if sr.joiner.guestID != claims.Sub {
+				s.mu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			replacedPeer = sr.joiner
 		}
 		sr.joiner = peer
 	}
 	hostPeer = sr.host
 	joinerPeer = sr.joiner
+	if hostPeer != nil && joinerPeer != nil {
+		reconnected = sr.everPaired
+		sr.everPaired = true
+	}
 	s.mu.Unlock()
+
+	if replacedPeer != nil {
+		_ = replacedPeer.conn.Close()
+	}
 
 	defer func() {
 		var other *signalPeer
+		intentional := false
 		s.mu.Lock()
 		if cur := s.signals[roomID]; cur != nil {
 			if role == "host" && cur.host == peer {
 				cur.host = nil
 				other = cur.joiner
+				intentional = peer.intentionalLeave
 				if roomCfg, exists := s.rooms[roomID]; exists && !roomCfg.IsOccupied {
 					delete(s.rooms, roomID)
 				}
 			} else if role == "joiner" && cur.joiner == peer {
 				cur.joiner = nil
 				other = cur.host
+				intentional = peer.intentionalLeave
 			}
 			if cur.host == nil && cur.joiner == nil {
 				delete(s.signals, roomID)
@@ -200,15 +228,19 @@ func (s *Server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 		}
 		s.mu.Unlock()
 		if other != nil {
-			_ = other.writeJSON(map[string]any{"type": "peer_left"})
+			if intentional {
+				_ = other.writeJSON(map[string]any{"type": "peer_left"})
+			} else {
+				_ = other.writeJSON(map[string]any{"type": "peer_disconnected"})
+			}
 		}
 		_ = conn.Close()
 	}()
 
-	// Notify peers once both sides are present so Host initiates WebRTC SDP Offer.
+	// Notify peers once both sides are present so Host initiates WebRTC SDP Offer (or ICE renegotiation).
 	if hostPeer != nil && joinerPeer != nil {
-		_ = hostPeer.writeJSON(map[string]any{"type": "peer_joined"})
-		_ = joinerPeer.writeJSON(map[string]any{"type": "peer_ready"})
+		_ = hostPeer.writeJSON(map[string]any{"type": "peer_joined", "reconnected": reconnected})
+		_ = joinerPeer.writeJSON(map[string]any{"type": "peer_ready", "reconnected": reconnected})
 	}
 
 	conn.SetReadLimit(signalMaxMsgBytes)
@@ -254,6 +286,12 @@ func (s *Server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 		if env.Type == "ping" {
 			_ = peer.writeJSON(map[string]any{"type": "pong"})
 			continue
+		}
+		if env.Type == "leave" {
+			s.mu.Lock()
+			peer.intentionalLeave = true
+			s.mu.Unlock()
+			return
 		}
 
 		var target *signalPeer

@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,14 +30,30 @@ import (
 )
 
 const (
-	roomIDAlphabet      = "abcdefghjkmnpqrstuvwxyz23456789"
-	maxJSONBodyBytes    = 4096
-	challengeTTL        = 2 * time.Minute
-	sessionTokenTTL     = 24 * time.Hour
-	defaultPoWDiff      = 18
-	defaultMaxRooms     = 100
-	defaultWaitTTLMin   = 10
-	defaultActiveTTLMin = 45
+	roomIDAlphabet         = "abcdefghjkmnpqrstuvwxyz23456789"
+	maxJSONBodyBytes       = 4096
+	challengeTTL           = 2 * time.Minute
+	sessionTokenTTL        = 24 * time.Hour
+	defaultPoWDiff         = 18
+	defaultMaxRooms        = 100
+	defaultWaitTTLMin      = 15
+	defaultActiveTTLMin    = 1440 // 24 hours for Direct P2P sessions
+	defaultLiveKitMaxMin   = 10   // Strict 10-minute cap for LiveKit Cloud fallback
+)
+
+var (
+	sessionAdjectives = []string{
+		"Velvet", "Crimson", "Golden", "Silver", "Midnight", "Emerald",
+		"Royal", "Cobalt", "Amber", "Obsidian", "Aurora", "Stellar",
+		"Noble", "Swift", "Silent", "Radiant", "Arctic", "Blazing",
+		"Ivory", "Cosmic", "Mystic", "Iron", "Thunder", "Sapphire",
+	}
+	sessionNouns = []string{
+		"Knight", "Gambit", "Rook", "Queen", "Bishop", "Citadel",
+		"Crown", "Castle", "Palace", "Fortress", "Endgame", "Fork",
+		"Tempo", "Vanguard", "Master", "Arena", "Duel", "Chronicle",
+		"Opening", "Tactic", "Spire", "Lancer", "Shield", "Beacon",
+	}
 )
 
 var validRoomIDRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]{4,36}$`)
@@ -56,6 +73,7 @@ type ServerConfig struct {
 	MaxActiveRooms     int
 	WaitingRoomTTL     time.Duration
 	ActiveRoomTTL      time.Duration
+	LiveKitMaxSession  time.Duration
 	TrustProxyHeaders  bool
 	CreateRateLimit    int
 	CreateRateWindow   time.Duration
@@ -99,7 +117,8 @@ func loadConfigFromEnv() ServerConfig {
 		PoWDifficulty:      getEnvInt("POW_DIFFICULTY", defaultPoWDiff, 4, 24),
 		MaxActiveRooms:     getEnvInt("MAX_ACTIVE_ROOMS", defaultMaxRooms, 1, 10000),
 		WaitingRoomTTL:     time.Duration(getEnvInt("WAITING_ROOM_TTL_MIN", defaultWaitTTLMin, 1, 120)) * time.Minute,
-		ActiveRoomTTL:      time.Duration(getEnvInt("ACTIVE_ROOM_TTL_MIN", defaultActiveTTLMin, 5, 240)) * time.Minute,
+		ActiveRoomTTL:      time.Duration(getEnvInt("ACTIVE_ROOM_TTL_MIN", defaultActiveTTLMin, 5, 2880)) * time.Minute,
+		LiveKitMaxSession:  time.Duration(getEnvInt("LIVEKIT_MAX_SESSION_MIN", defaultLiveKitMaxMin, 1, 30)) * time.Minute,
 		TrustProxyHeaders:  trustProxy,
 		CreateRateLimit:    getEnvInt("RATE_LIMIT_CREATE", 5, 1, 1000),
 		CreateRateWindow:   10 * time.Minute,
@@ -137,19 +156,23 @@ func getEnvInt(key string, fallback, minVal, maxVal int) int {
 
 // SessionConfig stores configuration for an active or waiting chess match room.
 type SessionConfig struct {
-	RoomID           string    `json:"room_id"`
-	HostGuestID      string    `json:"-"`
-	JoinerGuestID    string    `json:"-"`
-	GameMinutes      int       `json:"game_minutes"`
-	IncrementSeconds int       `json:"increment_seconds"`
-	StartMuted       bool      `json:"start_muted"`
-	StartCameraOff   bool      `json:"start_camera_off"`
-	StartChatOff     bool      `json:"start_chat_off"`
-	HostColor        string    `json:"host_color"`
-	JoinerColor      string    `json:"joiner_color"`
-	IsOccupied       bool      `json:"is_occupied"`
-	CreatedAt        time.Time `json:"created_at"`
-	OccupiedAt       time.Time `json:"occupied_at,omitempty"`
+	RoomID            string    `json:"room_id"`
+	SessionName       string    `json:"session_name"`
+	HostGuestID       string    `json:"-"`
+	JoinerGuestID     string    `json:"-"`
+	GameMinutes       int       `json:"game_minutes"`
+	IncrementSeconds  int       `json:"increment_seconds"`
+	StartMuted        bool      `json:"start_muted"`
+	StartCameraOff    bool      `json:"start_camera_off"`
+	StartChatOff      bool      `json:"start_chat_off"`
+	IsPrivate         bool      `json:"is_private"`
+	ForceP2P          bool      `json:"force_p2p"`
+	HostColor         string    `json:"host_color"`
+	JoinerColor       string    `json:"joiner_color"`
+	IsOccupied        bool      `json:"is_occupied"`
+	CreatedAt         time.Time `json:"created_at"`
+	OccupiedAt        time.Time `json:"occupied_at,omitempty"`
+	LiveKitFallbackAt time.Time `json:"-"`
 }
 
 // GuestClaims is the payload of a signed 24h guest session token.
@@ -341,6 +364,7 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("/api/auth/challenge", s.handleAuthChallenge)
 	mux.HandleFunc("/api/auth/verify", s.handleAuthVerify)
 	mux.HandleFunc("/api/session/create", s.requireGuestAuth(s.handleCreateSession))
+	mux.HandleFunc("/api/session/list", s.requireGuestAuth(s.handleListSessions))
 	mux.HandleFunc("/api/session/find_random", s.requireGuestAuth(s.handleFindRandomSession))
 	mux.HandleFunc("/api/session/join", s.requireGuestAuth(s.handleJoinSession))
 	mux.HandleFunc("/api/session/leave", s.requireGuestAuth(s.handleLeaveSession))
@@ -715,6 +739,52 @@ func (s *Server) evictStaleRoomsLocked(now time.Time) {
 	}
 }
 
+func (s *Server) liveKitMaxSession() time.Duration {
+	if s.cfg.LiveKitMaxSession > 0 {
+		return s.cfg.LiveKitMaxSession
+	}
+	return defaultLiveKitMaxMin * time.Minute
+}
+
+func sanitizeSessionName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var sb strings.Builder
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == ' ' || r == '-' || r == '_' || r == '#' || r == '\'' || r == '!' {
+			sb.WriteRune(r)
+		}
+		if sb.Len() >= 32 {
+			break
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func (s *Server) generateUniqueSessionNameLocked() string {
+	used := make(map[string]bool, len(s.rooms))
+	for _, r := range s.rooms {
+		used[strings.ToLower(r.SessionName)] = true
+	}
+	adjLen := big.NewInt(int64(len(sessionAdjectives)))
+	nounLen := big.NewInt(int64(len(sessionNouns)))
+	numMax := big.NewInt(90)
+	for attempt := 0; attempt < 24; attempt++ {
+		ai, _ := rand.Int(rand.Reader, adjLen)
+		ni, _ := rand.Int(rand.Reader, nounLen)
+		num, _ := rand.Int(rand.Reader, numMax)
+		candidate := fmt.Sprintf("%s %s #%02d", sessionAdjectives[ai.Int64()], sessionNouns[ni.Int64()], num.Int64()+10)
+		if !used[strings.ToLower(candidate)] {
+			return candidate
+		}
+	}
+	suffix, _ := randomHex(2)
+	return "Arena Match #" + strings.ToUpper(suffix)
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -725,17 +795,20 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		GameMinutes      int  `json:"game_minutes"`
-		IncrementSeconds int  `json:"increment_seconds"`
-		StartMuted       bool `json:"start_muted"`
-		StartCameraOff   bool `json:"start_camera_off"`
-		StartChatOff     bool `json:"start_chat_off"`
+		SessionName      string `json:"session_name"`
+		GameMinutes      int    `json:"game_minutes"`
+		IncrementSeconds int    `json:"increment_seconds"`
+		StartMuted       bool   `json:"start_muted"`
+		StartCameraOff   bool   `json:"start_camera_off"`
+		StartChatOff     bool   `json:"start_chat_off"`
+		IsPrivate        bool   `json:"is_private"`
+		ForceP2P         bool   `json:"force_p2p"`
 	}
 	if err := decodeLimitedJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request payload")
 		return
 	}
-	if req.GameMinutes < 0 || req.GameMinutes > 15 || req.IncrementSeconds < 0 || req.IncrementSeconds > 30 {
+	if req.GameMinutes < 0 || req.GameMinutes > 60 || req.IncrementSeconds < 0 || req.IncrementSeconds > 60 {
 		writeError(w, http.StatusBadRequest, "Invalid match timing parameters")
 		return
 	}
@@ -756,19 +829,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	claims := guestClaimsFromContext(r)
 	now := time.Now()
-	cfg := &SessionConfig{
-		RoomID:           roomID,
-		HostGuestID:      claims.Sub,
-		GameMinutes:      req.GameMinutes,
-		IncrementSeconds: req.IncrementSeconds,
-		StartMuted:       req.StartMuted,
-		StartCameraOff:   req.StartCameraOff,
-		StartChatOff:     req.StartChatOff,
-		HostColor:        hostColor,
-		JoinerColor:      joinerColor,
-		IsOccupied:       false,
-		CreatedAt:        now,
-	}
+	customName := sanitizeSessionName(req.SessionName)
 
 	s.mu.Lock()
 	s.evictStaleRoomsLocked(now)
@@ -777,17 +838,116 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "Arena is currently at capacity. Please try again in a minute.")
 		return
 	}
+	sessionName := customName
+	if sessionName == "" {
+		sessionName = s.generateUniqueSessionNameLocked()
+	}
+	cfg := &SessionConfig{
+		RoomID:           roomID,
+		SessionName:      sessionName,
+		HostGuestID:      claims.Sub,
+		GameMinutes:      req.GameMinutes,
+		IncrementSeconds: req.IncrementSeconds,
+		StartMuted:       req.StartMuted,
+		StartCameraOff:   req.StartCameraOff,
+		StartChatOff:     req.StartChatOff,
+		IsPrivate:        req.IsPrivate,
+		ForceP2P:         req.ForceP2P,
+		HostColor:        hostColor,
+		JoinerColor:      joinerColor,
+		IsOccupied:       false,
+		CreatedAt:        now,
+	}
 	s.rooms[roomID] = cfg
 	s.mu.Unlock()
 
+	livekitAvail := s.isLiveKitConfigured() && !cfg.ForceP2P
 	writeJSON(w, http.StatusOK, map[string]any{
-		"room_id":           roomID,
-		"role":              "host",
-		"signal_path":       "/ws/signal",
-		"livekit_available": s.isLiveKitConfigured(),
-		"color":             hostColor,
-		"game_minutes":      cfg.GameMinutes,
-		"increment_seconds": cfg.IncrementSeconds,
+		"room_id":             roomID,
+		"session_name":        cfg.SessionName,
+		"role":                "host",
+		"signal_path":         "/ws/signal",
+		"livekit_available":   livekitAvail,
+		"force_p2p":           cfg.ForceP2P,
+		"is_private":          cfg.IsPrivate,
+		"livekit_max_seconds": int(s.liveKitMaxSession().Seconds()),
+		"color":               hostColor,
+		"game_minutes":        cfg.GameMinutes,
+		"increment_seconds":   cfg.IncrementSeconds,
+	})
+}
+
+// handleListSessions returns all open (public, waiting) hosted sessions for the Arena Dashboard.
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	if !s.enforceRateLimit(w, r, s.joinLimiter) {
+		return
+	}
+
+	now := time.Now()
+	type publicSession struct {
+		RoomID           string    `json:"room_id"`
+		SessionName      string    `json:"session_name"`
+		GameMinutes      int       `json:"game_minutes"`
+		IncrementSeconds int       `json:"increment_seconds"`
+		ForceP2P         bool      `json:"force_p2p"`
+		HostColor        string    `json:"host_color"`
+		StartMuted       bool      `json:"start_muted"`
+		StartCameraOff   bool      `json:"start_camera_off"`
+		StartChatOff     bool      `json:"start_chat_off"`
+		CreatedAt        time.Time `json:"created_at"`
+		WaitingSeconds   int       `json:"waiting_seconds"`
+	}
+
+	sessions := make([]publicSession, 0)
+	waitingCount := 0
+	activeCount := 0
+
+	s.mu.Lock()
+	s.evictStaleRoomsLocked(now)
+	for _, cfg := range s.rooms {
+		if cfg.IsOccupied {
+			activeCount++
+			continue
+		}
+		waitingCount++
+		if cfg.IsPrivate {
+			continue
+		}
+		waitSec := int(now.Sub(cfg.CreatedAt).Seconds())
+		if waitSec < 0 {
+			waitSec = 0
+		}
+		sessions = append(sessions, publicSession{
+			RoomID:           cfg.RoomID,
+			SessionName:      cfg.SessionName,
+			GameMinutes:      cfg.GameMinutes,
+			IncrementSeconds: cfg.IncrementSeconds,
+			ForceP2P:         cfg.ForceP2P,
+			HostColor:        cfg.HostColor,
+			StartMuted:       cfg.StartMuted,
+			StartCameraOff:   cfg.StartCameraOff,
+			StartChatOff:     cfg.StartChatOff,
+			CreatedAt:        cfg.CreatedAt,
+			WaitingSeconds:   waitSec,
+		})
+	}
+	s.mu.Unlock()
+
+	sort.Slice(sessions, func(i, j int) bool {
+		return sessions[i].CreatedAt.After(sessions[j].CreatedAt)
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessions": sessions,
+		"stats": map[string]any{
+			"waiting_rooms":  waitingCount,
+			"active_matches": activeCount,
+			"players_online": waitingCount + activeCount*2,
+		},
 	})
 }
 
@@ -808,7 +968,7 @@ func (s *Server) handleFindRandomSession(w http.ResponseWriter, r *http.Request)
 	s.evictStaleRoomsLocked(now)
 	var oldest *SessionConfig
 	for _, cfg := range s.rooms {
-		if !cfg.IsOccupied {
+		if !cfg.IsOccupied && !cfg.IsPrivate {
 			if oldest == nil || cfg.CreatedAt.Before(oldest.CreatedAt) {
 				oldest = cfg
 			}
@@ -832,15 +992,19 @@ func (s *Server) handleFindRandomSession(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	livekitAvail := s.isLiveKitConfigured() && !matched.ForceP2P
 	writeJSON(w, http.StatusOK, map[string]any{
-		"found":             true,
-		"room_id":           matched.RoomID,
-		"role":              "joiner",
-		"signal_path":       "/ws/signal",
-		"livekit_available": s.isLiveKitConfigured(),
-		"color":             matched.JoinerColor,
-		"game_minutes":      matched.GameMinutes,
-		"increment_seconds": matched.IncrementSeconds,
+		"found":               true,
+		"room_id":             matched.RoomID,
+		"session_name":        matched.SessionName,
+		"role":                "joiner",
+		"signal_path":         "/ws/signal",
+		"livekit_available":   livekitAvail,
+		"force_p2p":           matched.ForceP2P,
+		"livekit_max_seconds": int(s.liveKitMaxSession().Seconds()),
+		"color":               matched.JoinerColor,
+		"game_minutes":        matched.GameMinutes,
+		"increment_seconds":   matched.IncrementSeconds,
 	})
 }
 
@@ -893,15 +1057,19 @@ func (s *Server) handleJoinSession(w http.ResponseWriter, r *http.Request) {
 	matched = *cfg
 	s.mu.Unlock()
 
+	livekitAvail := s.isLiveKitConfigured() && !matched.ForceP2P
 	writeJSON(w, http.StatusOK, map[string]any{
-		"found":             true,
-		"room_id":           matched.RoomID,
-		"role":              "joiner",
-		"signal_path":       "/ws/signal",
-		"livekit_available": s.isLiveKitConfigured(),
-		"color":             matched.JoinerColor,
-		"game_minutes":      matched.GameMinutes,
-		"increment_seconds": matched.IncrementSeconds,
+		"found":               true,
+		"room_id":             matched.RoomID,
+		"session_name":        matched.SessionName,
+		"role":                "joiner",
+		"signal_path":         "/ws/signal",
+		"livekit_available":   livekitAvail,
+		"force_p2p":           matched.ForceP2P,
+		"livekit_max_seconds": int(s.liveKitMaxSession().Seconds()),
+		"color":               matched.JoinerColor,
+		"game_minutes":        matched.GameMinutes,
+		"increment_seconds":   matched.IncrementSeconds,
 	})
 }
 
@@ -936,12 +1104,20 @@ func (s *Server) handleLiveKitFallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	claims := guestClaimsFromContext(r)
+	now := time.Now()
+	maxRelay := s.liveKitMaxSession()
+
 	s.mu.Lock()
-	s.evictStaleRoomsLocked(time.Now())
+	s.evictStaleRoomsLocked(now)
 	cfg, ok := s.rooms[roomID]
 	if !ok {
 		s.mu.Unlock()
 		writeError(w, http.StatusNotFound, "Session not found or expired")
+		return
+	}
+	if cfg.ForceP2P {
+		s.mu.Unlock()
+		writeError(w, http.StatusForbidden, "This session is locked to Direct P2P only.")
 		return
 	}
 	isHost := false
@@ -958,15 +1134,24 @@ func (s *Server) handleLiveKitFallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "Not a participant of this match room")
 		return
 	}
-	gameMinutes := cfg.GameMinutes
+	if cfg.LiveKitFallbackAt.IsZero() {
+		cfg.LiveKitFallbackAt = now
+	}
+	deadline := cfg.LiveKitFallbackAt.Add(maxRelay)
+	remaining := deadline.Sub(now)
 	s.mu.Unlock()
+
+	if remaining <= 5*time.Second {
+		writeError(w, http.StatusGone, "LiveKit 10-minute relay limit reached. Switch to Direct P2P for free 24-hour sessions.")
+		return
+	}
 
 	identSuffix, _ := randomHex(3)
 	prefix := "joiner_"
 	if isHost {
 		prefix = "host_"
 	}
-	token, err := s.generateLiveKitToken(roomID, prefix+identSuffix, isHost, matchTokenTTL(gameMinutes))
+	token, err := s.generateLiveKitToken(roomID, prefix+identSuffix, isHost, remaining)
 	if err != nil {
 		log.Printf("Error generating fallback LiveKit token: %v", err)
 		writeError(w, http.StatusInternalServerError, "Failed to generate LiveKit fallback token")
@@ -974,9 +1159,12 @@ func (s *Server) handleLiveKitFallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"room_id":     roomID,
-		"livekit_url": s.cfg.LiveKitURL,
-		"token":       token,
+		"room_id":              roomID,
+		"livekit_url":          s.cfg.LiveKitURL,
+		"token":                token,
+		"expires_at_ms":        deadline.UnixMilli(),
+		"max_duration_seconds": int(maxRelay.Seconds()),
+		"remaining_seconds":    int(remaining.Seconds()),
 	})
 }
 
@@ -1012,17 +1200,6 @@ func (s *Server) handleLeaveSession(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{"removed": removed})
-}
-
-func matchTokenTTL(gameMinutes int) time.Duration {
-	mins := gameMinutes*2 + 15
-	if mins < 20 {
-		mins = 20
-	}
-	if mins > 60 {
-		mins = 60
-	}
-	return time.Duration(mins) * time.Minute
 }
 
 func (s *Server) generateLiveKitToken(roomName, identity string, isHost bool, ttl time.Duration) (string, error) {
